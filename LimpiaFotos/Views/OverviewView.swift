@@ -1,0 +1,266 @@
+import SwiftUI
+
+struct OverviewView: View {
+    @EnvironmentObject private var analyzer: PhotoAnalyzer
+    @Binding var selectedTab: AppTab
+    @Binding var analyzeSection: AnalyzeSection
+
+    private var videoFraction: Double {
+        guard analyzer.totalBytes > 0 else { return 0 }
+        return Double(analyzer.totalVideoBytes) / Double(analyzer.totalBytes)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    // Storage Hero Card
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Espacio analizado")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(Formatters.bytes(analyzer.totalBytes))
+                                    .font(.title.bold().monospacedDigit())
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("Ahorro sugerido")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(Formatters.bytes(analyzer.estimatedReclaimableBytes))
+                                    .font(.title2.bold().monospacedDigit())
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+
+                        // Photos vs Videos stacked bar
+                        GeometryReader { geo in
+                            HStack(spacing: 2) {
+                                Rectangle()
+                                    .fill(Color.blue)
+                                    .frame(width: max(0, geo.size.width * videoFraction))
+                                Rectangle()
+                                    .fill(Color.teal)
+                            }
+                            .clipShape(Capsule())
+                        }
+                        .frame(height: 10)
+
+                        HStack(spacing: 16) {
+                            Label(
+                                "Videos: \(Formatters.bytes(analyzer.totalVideoBytes)) (\(analyzer.totalVideosCount))",
+                                systemImage: "circle.fill"
+                            )
+                            .foregroundStyle(.blue)
+                            .font(.caption)
+
+                            Label(
+                                "Fotos: \(Formatters.bytes(analyzer.totalImageBytes)) (\(analyzer.totalImagesCount))",
+                                systemImage: "circle.fill"
+                            )
+                            .foregroundStyle(.teal)
+                            .font(.caption)
+                        }
+
+                        if analyzer.lastFreedBytes > 0 {
+                            Label(
+                                "Liberado en esta sesión: \(Formatters.bytes(analyzer.lastFreedBytes))",
+                                systemImage: "checkmark.seal.fill"
+                            )
+                            .font(.caption.bold())
+                            .foregroundStyle(.green)
+                        }
+                    }
+                    .padding()
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+
+                    // Quick Action Cards
+                    VStack(spacing: 10) {
+                        categoryRow(
+                            title: "Duplicados exactos",
+                            subtitle: "\(analyzer.duplicateGroups.count) grupo(s) · \(analyzer.duplicateExtraCount) copia(s) extra",
+                            trailing: Formatters.bytes(analyzer.duplicateWastedBytes),
+                            icon: "doc.on.doc.fill",
+                            color: .red
+                        ) {
+                            analyzeSection = .duplicates
+                            selectedTab = .analyze
+                        }
+
+                        categoryRow(
+                            title: "Fotos similares y ráfagas",
+                            subtitle: "\(analyzer.similarGroups.count) ráfaga(s) · Mejor toma sugerida con Apple Vision",
+                            trailing: Formatters.bytes(analyzer.similarReclaimableBytes),
+                            icon: "square.stack.3d.up.fill",
+                            color: .teal
+                        ) {
+                            analyzeSection = .similar
+                            selectedTab = .analyze
+                        }
+
+                        categoryRow(
+                            title: "Videos más pesados",
+                            subtitle: "\(analyzer.totalVideosCount) videos ordenados por tamaño",
+                            trailing: Formatters.bytes(analyzer.totalVideoBytes),
+                            icon: "film.fill",
+                            color: .blue
+                        ) {
+                            selectedTab = .videos
+                        }
+
+                        categoryRow(
+                            title: "Borrosas, oscuras y capturas",
+                            subtitle: "\(analyzer.blurryItems.count) borrosas · \(analyzer.darkItems.count) oscuras · \(analyzer.screenshotItems.count) capturas",
+                            trailing: "\(analyzer.qualityIssueUniqueIds.count)",
+                            icon: "camera.filters",
+                            color: .orange
+                        ) {
+                            analyzeSection = .quality
+                            selectedTab = .analyze
+                        }
+
+                        categoryRow(
+                            title: "Modo Swipe rápido",
+                            subtitle: "Desliza a la izquierda para eliminar o derecha para conservar",
+                            trailing: "Iniciar",
+                            icon: "hand.draw.fill",
+                            color: .green
+                        ) {
+                            selectedTab = .swipe
+                        }
+                    }
+
+                    // Live Sensitivity Settings
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Sensibilidad del análisis")
+                            .font(.headline)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Similitud de ráfagas (Vision)")
+                                    .font(.caption)
+                                Spacer()
+                                Text(String(format: "%.2f", analyzer.settings.similarityThreshold))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(
+                                value: $analyzer.settings.similarityThreshold,
+                                in: 0.25...0.70,
+                                step: 0.03
+                            ) {
+                                Text("Similitud")
+                            } onEditingChanged: { editing in
+                                if !editing { analyzer.recomputeGroups() }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Umbral de borrosidad")
+                                    .font(.caption)
+                                Spacer()
+                                Text("< \(Int(analyzer.settings.blurThreshold))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(
+                                value: $analyzer.settings.blurThreshold,
+                                in: 20...140,
+                                step: 5
+                            ) {
+                                Text("Borrosidad")
+                            } onEditingChanged: { editing in
+                                if !editing { analyzer.recomputeGroups() }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Umbral de oscuridad")
+                                    .font(.caption)
+                                Spacer()
+                                Text("< \(Int(analyzer.settings.darkThreshold))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(
+                                value: $analyzer.settings.darkThreshold,
+                                in: 15...80,
+                                step: 3
+                            ) {
+                                Text("Oscuridad")
+                            } onEditingChanged: { editing in
+                                if !editing { analyzer.recomputeGroups() }
+                            }
+                        }
+                    }
+                    .padding()
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                }
+                .padding()
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("LimpiaFotos")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        Task { await analyzer.startScan() }
+                    } label: {
+                        Label("Re-escanear", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(analyzer.isScanning)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func categoryRow(
+        title: String,
+        subtitle: String,
+        trailing: String,
+        icon: String,
+        color: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(color)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer()
+
+                Text(trailing)
+                    .font(.caption.bold().monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.bold())
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(12)
+            .background(Color(.secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+    }
+}
