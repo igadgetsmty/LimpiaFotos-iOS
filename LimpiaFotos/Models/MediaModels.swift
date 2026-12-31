@@ -26,6 +26,7 @@ struct MediaItem: Identifiable, Hashable {
     var brightness: Double = 128
     var darkRatio: Double = 0
     var qualityScore: Double = 50
+    var hasQualityAnalyzed: Bool = false
     var isBlurry: Bool = false
     var isDark: Bool = false
     var sha256: String?

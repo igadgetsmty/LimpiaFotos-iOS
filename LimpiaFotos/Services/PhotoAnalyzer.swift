@@ -28,8 +28,8 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var hasCompletedScan: Bool = false
     @Published var lastFreedBytes: Int64 = 0
 
-    // Cached feature prints so threshold slider adjustments are instantaneous without rescanning disk
     private var featurePrints: [String: VNFeaturePrintObservation] = [:]
+    private var scanCancelled: Bool = false
 
     var totalBytes: Int64 {
         allItems.reduce(0) { $0 + $1.sizeBytes }
@@ -97,54 +97,113 @@ final class PhotoAnalyzer: ObservableObject {
         authorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     }
 
+    func stopScan() {
+        scanCancelled = true
+        statusMessage = "Análisis pausado (\(allItems.count) archivos)"
+    }
+
     func startScan() async {
         guard !isScanning else { return }
         isScanning = true
-        progress = 0.02
+        scanCancelled = false
+        progress = 0.01
         errorMessage = nil
-        statusMessage = "Leyendo catálogo de Fotos..."
+        statusMessage = "Abriendo fototeca..."
         featurePrints.removeAll()
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            UIApplication.shared.isIdleTimerDisabled = false
+            isScanning = false
+        }
 
         let currentSettings = settings
 
-        // Phase 1: Fetch PHAssets & real file sizes off main actor
-        let fetchedItems: [MediaItem] = await Task.detached(priority: .userInitiated) {
+        // Phase 1A: Instant PHAsset fetch (fast metadata only, ~0.2s even for 50,000 items)
+        let fetchedAssets: [PHAsset] = await Task.detached(priority: .userInitiated) {
             let fetchOptions = PHFetchOptions()
             fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             let result = PHAsset.fetchAssets(with: fetchOptions)
-
-            var items: [MediaItem] = []
-            items.reserveCapacity(result.count)
-
+            var list: [PHAsset] = []
+            list.reserveCapacity(result.count)
             result.enumerateObjects { asset, _, _ in
-                guard asset.mediaType == .image || asset.mediaType == .video else { return }
-                let resources = PHAssetResource.assetResources(for: asset)
-                let primary = resources.first(where: {
-                    $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo
-                }) ?? resources.first
-
-                let size = (primary?.value(forKey: "fileSize") as? Int64) ?? 0
-                let fname = primary?.originalFilename ?? (asset.mediaType == .video ? "Video.MOV" : "Foto.HEIC")
-                let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
-
-                items.append(MediaItem(
-                    id: asset.localIdentifier,
-                    asset: asset,
-                    filename: fname,
-                    isVideo: asset.mediaType == .video,
-                    sizeBytes: size,
-                    pixelWidth: asset.pixelWidth,
-                    pixelHeight: asset.pixelHeight,
-                    duration: asset.duration,
-                    creationDate: asset.creationDate,
-                    isScreenshot: isShot
-                ))
+                if asset.mediaType == .image || asset.mediaType == .video {
+                    list.append(asset)
+                }
             }
-            return items
+            return list
         }.value
 
-        var workingItems = fetchedItems
-        progress = 0.15
+        let totalAssets = fetchedAssets.count
+        if totalAssets == 0 {
+            allItems = []
+            recomputeGroups(using: currentSettings)
+            progress = 1.0
+            hasCompletedScan = true
+            statusMessage = "No se encontraron fotos ni videos"
+            return
+        }
+
+        // Phase 1B: Read real file sizes in batches with LIVE progress (2% -> 25%)
+        statusMessage = "Leyendo tamaños (0/\(totalAssets))..."
+        var workingItems: [MediaItem] = []
+        workingItems.reserveCapacity(totalAssets)
+
+        let batchSize = 200
+        var offset = 0
+        while offset < totalAssets {
+            if scanCancelled { break }
+            let end = min(offset + batchSize, totalAssets)
+            let slice = Array(fetchedAssets[offset..<end])
+
+            let batchItems: [MediaItem] = await Task.detached(priority: .userInitiated) {
+                var out: [MediaItem] = []
+                out.reserveCapacity(slice.count)
+                autoreleasepool {
+                    for asset in slice {
+                        let resources = PHAssetResource.assetResources(for: asset)
+                        let primary = resources.first(where: {
+                            $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo
+                        }) ?? resources.first
+
+                        let size = (primary?.value(forKey: "fileSize") as? Int64) ?? 0
+                        let fname = primary?.originalFilename ?? (asset.mediaType == .video ? "Video.MOV" : "Foto.HEIC")
+                        let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
+
+                        out.append(MediaItem(
+                            id: asset.localIdentifier,
+                            asset: asset,
+                            filename: fname,
+                            isVideo: asset.mediaType == .video,
+                            sizeBytes: size,
+                            pixelWidth: asset.pixelWidth,
+                            pixelHeight: asset.pixelHeight,
+                            duration: asset.duration,
+                            creationDate: asset.creationDate,
+                            isScreenshot: isShot
+                        ))
+                    }
+                }
+                return out
+            }.value
+
+            workingItems.append(contentsOf: batchItems)
+            offset = end
+            progress = 0.02 + 0.23 * (Double(offset) / Double(totalAssets))
+            statusMessage = "Leyendo tamaños (\(offset)/\(totalAssets))..."
+        }
+
+        // Unlock full UI IMMEDIATELY so the user can already review Heavy Videos, Screenshots & Swipe
+        // while exact duplicates & Apple Vision run progressively in the background!
+        let existingIds = Set(workingItems.map(\.id))
+        trashQueue = trashQueue.intersection(existingIds)
+        allItems = workingItems
+        recomputeGroups(using: currentSettings)
+        hasCompletedScan = true
+
+        if scanCancelled {
+            progress = 1.0
+            return
+        }
 
         // Phase 2: Exact duplicate detection (group by exact fileSize > 0, then stream SHA-256)
         statusMessage = "Buscando duplicados exactos..."
@@ -156,36 +215,49 @@ final class PhotoAnalyzer: ObservableObject {
         if !dupCandidateIndices.isEmpty {
             let totalDupCands = dupCandidateIndices.count
             for (step, idx) in dupCandidateIndices.enumerated() {
+                if scanCancelled { break }
                 let asset = workingItems[idx].asset
                 if let digest = await Self.computeSHA256(for: asset) {
                     workingItems[idx].sha256 = digest
                 }
-                if step % 5 == 0 || step == totalDupCands - 1 {
-                    progress = 0.15 + 0.25 * (Double(step + 1) / Double(totalDupCands))
+                if step % 3 == 0 || step == totalDupCands - 1 {
+                    progress = 0.25 + 0.20 * (Double(step + 1) / Double(totalDupCands))
+                    statusMessage = "Duplicados (\(step + 1)/\(totalDupCands))..."
                 }
             }
+            allItems = workingItems
+            recomputeGroups(using: currentSettings)
         }
-        progress = 0.40
+        progress = 0.45
 
-        // Phase 3: Analyze images (Apple Vision feature print + sharpness + brightness)
+        if scanCancelled {
+            progress = 1.0
+            return
+        }
+
+        // Phase 3: Progressive image analysis (Apple Vision feature print + sharpness + brightness)
         let imageIndices = workingItems.indices.filter { !workingItems[$0].isVideo }
         let totalImages = max(1, imageIndices.count)
         var prints: [String: VNFeaturePrintObservation] = [:]
         prints.reserveCapacity(imageIndices.count)
 
-        statusMessage = "Analizando nitidez, luz y similitud con Apple Vision..."
+        statusMessage = "Analizando nitidez y ráfagas (0/\(imageIndices.count))..."
         for (step, idx) in imageIndices.enumerated() {
+            if scanCancelled { break }
             let item = workingItems[idx]
             if let cgImage = await Self.requestAnalysisCGImage(for: item.asset) {
-                let metrics = await Task.detached(priority: .userInitiated) { () -> (QualityMetrics, VNFeaturePrintObservation?) in
-                    let q = ImageQualityMetrics.evaluate(cgImage: cgImage)
-                    let fp = Self.computeFeaturePrint(cgImage: cgImage)
-                    return (q, fp)
+                let metrics = await Task.detached(priority: .utility) { () -> (QualityMetrics, VNFeaturePrintObservation?) in
+                    autoreleasepool {
+                        let q = ImageQualityMetrics.evaluate(cgImage: cgImage)
+                        let fp = Self.computeFeaturePrint(cgImage: cgImage)
+                        return (q, fp)
+                    }
                 }.value
 
                 workingItems[idx].sharpness = metrics.0.sharpness
                 workingItems[idx].brightness = metrics.0.brightness
                 workingItems[idx].darkRatio = metrics.0.darkRatio
+                workingItems[idx].hasQualityAnalyzed = true
                 workingItems[idx].qualityScore = ImageQualityMetrics.qualityScore(
                     sharpness: metrics.0.sharpness,
                     width: item.pixelWidth,
@@ -196,27 +268,31 @@ final class PhotoAnalyzer: ObservableObject {
                     prints[item.id] = fp
                 }
             }
-            if step % 8 == 0 || step == imageIndices.count - 1 {
-                progress = 0.40 + 0.50 * (Double(step + 1) / Double(totalImages))
+
+            if step % 15 == 0 || step == imageIndices.count - 1 {
+                progress = 0.45 + 0.50 * (Double(step + 1) / Double(totalImages))
                 statusMessage = "Analizando fotos (\(step + 1)/\(imageIndices.count))..."
+            }
+
+            // Publish intermediate results every 250 photos so Similares & Borrosas fill live
+            if step > 0 && step % 250 == 0 {
+                featurePrints = prints
+                allItems = workingItems
+                recomputeGroups(using: currentSettings)
             }
         }
 
         featurePrints = prints
         allItems = workingItems
-        progress = 0.92
+        progress = 0.96
         statusMessage = "Agrupando resultados..."
-
-        // Remove stale IDs from trashQueue if assets no longer exist
-        let existingIds = Set(workingItems.map(\.id))
-        trashQueue = trashQueue.intersection(existingIds)
 
         recomputeGroups(using: currentSettings)
 
         progress = 1.0
-        hasCompletedScan = true
-        isScanning = false
-        statusMessage = "Análisis completado (\(workingItems.count) archivos)"
+        statusMessage = scanCancelled
+            ? "Análisis detenido (\(workingItems.count) archivos)"
+            : "Análisis completado (\(workingItems.count) archivos)"
     }
 
     /// Recomputes duplicates, Vision similarity clusters, and quality flags immediately when user adjusts sliders.
@@ -233,8 +309,8 @@ final class PhotoAnalyzer: ObservableObject {
                     updated[i].flags.insert(.heavyVideo)
                 }
             } else {
-                updated[i].isBlurry = !updated[i].isScreenshot && updated[i].sharpness > 0 && updated[i].sharpness < cfg.blurThreshold
-                updated[i].isDark = updated[i].brightness < cfg.darkThreshold || updated[i].darkRatio > 0.80
+                updated[i].isBlurry = updated[i].hasQualityAnalyzed && !updated[i].isScreenshot && updated[i].sharpness < cfg.blurThreshold
+                updated[i].isDark = updated[i].hasQualityAnalyzed && (updated[i].brightness < cfg.darkThreshold || updated[i].darkRatio > 0.80)
                 if updated[i].isScreenshot { updated[i].flags.insert(.screenshot) }
                 if updated[i].isBlurry { updated[i].flags.insert(.blurry) }
                 if updated[i].isDark { updated[i].flags.insert(.dark) }
@@ -251,7 +327,6 @@ final class PhotoAnalyzer: ObservableObject {
 
         var dGroups: [DuplicateGroup] = []
         for (sha, indices) in shaMap where indices.count >= 2 {
-            // Keep oldest creation date as original
             let sorted = indices.sorted { a, b in
                 let da = updated[a].creationDate ?? Date.distantFuture
                 let db = updated[b].creationDate ?? Date.distantFuture
@@ -301,8 +376,8 @@ final class PhotoAnalyzer: ObservableObject {
             if ra != rb { parent[rb] = ra }
         }
 
-        // Compare all pairs for <= 1200 photos; use chronological window ±150 for massive libraries
-        let windowLimit = n <= 1200 ? n : 150
+        // Compare all pairs for <= 800 photos; use chronological window ±120 for massive libraries
+        let windowLimit = n <= 800 ? n : 120
         for i in 0..<n {
             guard let fpA = featurePrints[updated[candIndices[i]].id] else { continue }
             let upper = min(n, i + 1 + windowLimit)
@@ -343,7 +418,6 @@ final class PhotoAnalyzer: ObservableObject {
         }
         sGroups.sort { $0.reclaimableBytes > $1.reclaimableBytes }
 
-        // Publish updated collections
         allItems = updated
         itemsById = Dictionary(uniqueKeysWithValues: updated.map { ($0.id, $0) })
         duplicateGroups = dGroups
@@ -396,7 +470,6 @@ final class PhotoAnalyzer: ObservableObject {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.deleteAssets(assetsToDelete as NSArray)
             }
-            // Remove deleted items from local state
             let deletedSet = Set(targetIds)
             allItems.removeAll { deletedSet.contains($0.id) }
             for id in targetIds {
@@ -466,7 +539,7 @@ final class PhotoAnalyzer: ObservableObject {
 
             PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: 320, height: 320),
+                targetSize: CGSize(width: 256, height: 256),
                 contentMode: .aspectFit,
                 options: options
             ) { image, _ in

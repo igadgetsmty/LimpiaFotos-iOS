@@ -127,6 +127,13 @@ struct ContentView: View {
                     Spacer()
                     Text("\(Int(analyzer.progress * 100))%")
                         .font(.caption.monospacedDigit())
+                    Button {
+                        analyzer.stopScan()
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)

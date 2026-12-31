@@ -69,9 +69,9 @@ jobs:
                 "category": "utilities",
                 "versions": [
                   {
-                    "version": "1.0.0",
+                    "version": "1.1.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Versión inicial con duplicados exactos, ráfagas Apple Vision, videos pesados, borrosas/oscuras/capturas, Modo Swipe y papelera segura.",
+                    "localizedDescription": "Escaneo progresivo mucho más rápido para fototecas grandes: progreso en vivo al leer tamaños, acceso inmediato a Videos pesados y Capturas mientras Vision analiza en segundo plano, y botón de pausa.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
