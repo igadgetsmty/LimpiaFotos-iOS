@@ -71,7 +71,7 @@ jobs:
                   {
                     "version": "1.3.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Caché persistente en disco (al actualizar o reabrir ya no re-analiza lo ya escaneado) + nueva sección Por tipo con Apple Vision (Personas/Caras, Recibos y Docs, Capturas, Mascotas, Comida, Paisajes, Deportes y Autos).",
+                    "localizedDescription": "Caché persistente en disco (ya no re-analiza al actualizar o reabrir), ejecución en segundo plano con guardado automático y reanudación (BGProcessingTask), y nueva sección Por tipo con Apple Vision (Caras, Recibos y Docs, Capturas, Mascotas, Comida, Paisajes, Deportes).",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

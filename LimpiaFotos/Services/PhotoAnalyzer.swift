@@ -1,3 +1,4 @@
+import BackgroundTasks
 import CryptoKit
 import Foundation
 import Photos
@@ -13,6 +14,9 @@ private struct ImageAnalysisOutput {
 
 @MainActor
 final class PhotoAnalyzer: ObservableObject {
+    static let shared = PhotoAnalyzer()
+    static let bgProcessingTaskIdentifier = "com.limpiafotos.app.scan"
+
     @Published var authorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published var isScanning: Bool = false
     @Published var progress: Double = 0
@@ -41,6 +45,12 @@ final class PhotoAnalyzer: ObservableObject {
     private var cachedSimilarGroupIds: [[String]] = []
     private var deletedIds = Set<String>()
     private var scanCancelled: Bool = false
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var wasInterruptedBySystem: Bool = false
+
+    var hasPendingUnanalyzedPhotos: Bool {
+        allItems.contains { !$0.isVideo && !$0.hasQualityAnalyzed }
+    }
 
     var cloudOnlyCount: Int {
         allItems.filter { $0.isCloudOnly }.count
@@ -114,8 +124,98 @@ final class PhotoAnalyzer: ObservableObject {
 
     func stopScan() {
         scanCancelled = true
+        wasInterruptedBySystem = false
         statusMessage = "Análisis pausado (\(allItems.count) archivos)"
+        saveCacheCheckpoint()
+        endExtendedBackgroundExecution()
+    }
+
+    func saveCacheCheckpoint() {
+        guard !allItems.isEmpty else { return }
         AnalysisCache.save(items: allItems, similarGroups: similarGroups)
+    }
+
+    /// Called when the user switches apps or locks the screen: requests extended iOS background time,
+    /// saves progress to disk, and schedules a BGProcessingTask so iOS can continue while idle/charging.
+    func handleDidEnterBackground() {
+        saveCacheCheckpoint()
+        if isScanning {
+            beginExtendedBackgroundExecution()
+            scheduleBackgroundProcessingTask()
+        } else if hasPendingUnanalyzedPhotos && !scanCancelled {
+            scheduleBackgroundProcessingTask()
+        }
+    }
+
+    /// Called when the user returns to LimpiaFotos: cleans up background task and auto-resumes if iOS paused it.
+    func handleDidBecomeActive() {
+        endExtendedBackgroundExecution()
+        if wasInterruptedBySystem && !isScanning && hasPendingUnanalyzedPhotos {
+            wasInterruptedBySystem = false
+            Task {
+                await startScan(forceFullRescan: false)
+            }
+        }
+    }
+
+    private func beginExtendedBackgroundExecution() {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "LimpiaFotosBackgroundScan") { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isScanning {
+                    self.wasInterruptedBySystem = true
+                    self.scanCancelled = true
+                    self.saveCacheCheckpoint()
+                    self.scheduleBackgroundProcessingTask()
+                }
+                self.endExtendedBackgroundExecution()
+            }
+        }
+    }
+
+    private func endExtendedBackgroundExecution() {
+        guard backgroundTaskID != .invalid else { return }
+        let idToEnd = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(idToEnd)
+    }
+
+    func scheduleBackgroundProcessingTask() {
+        let request = BGProcessingTaskRequest(identifier: Self.bgProcessingTaskIdentifier)
+        request.requiresNetworkConnectivity = false
+        request.requiresExternalPower = false
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    func handleBackgroundProcessingTask(_ task: BGProcessingTask) {
+        task.expirationHandler = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                self.wasInterruptedBySystem = true
+                self.scanCancelled = true
+                self.saveCacheCheckpoint()
+                if self.hasPendingUnanalyzedPhotos {
+                    self.scheduleBackgroundProcessingTask()
+                }
+                task.setTaskCompleted(success: false)
+            }
+        }
+
+        Task { @MainActor in
+            if !self.isScanning {
+                await self.startScan(forceFullRescan: false)
+            }
+            let finishedAll = !self.hasPendingUnanalyzedPhotos
+            if !finishedAll {
+                self.scheduleBackgroundProcessingTask()
+            }
+            task.setTaskCompleted(success: finishedAll)
+        }
     }
 
     func startScan(forceFullRescan: Bool = false) async {
@@ -136,6 +236,7 @@ final class PhotoAnalyzer: ObservableObject {
         defer {
             UIApplication.shared.isIdleTimerDisabled = false
             isScanning = false
+            endExtendedBackgroundExecution()
         }
 
         let currentSettings = settings
