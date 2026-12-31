@@ -183,9 +183,10 @@ struct OverviewView: View {
 
                         let peopleCount = analyzer.itemsByCategory[.people]?.count ?? 0
                         let receiptCount = analyzer.itemsByCategory[.receipts]?.count ?? 0
+                        let productCount = analyzer.itemsByCategory[.products]?.count ?? 0
                         categoryRow(
-                            title: "Por tipo (Caras, Recibos, Comida…)",
-                            subtitle: "\(peopleCount) personas/caras · \(receiptCount) recibos/docs · mascotas, paisajes",
+                            title: "Por tipo (Caras, Tickets, Productos…)",
+                            subtitle: "\(peopleCount) caras (\(analyzer.personClusters.count) grupos) · \(receiptCount) tickets · \(productCount) productos",
                             trailing: "Ver tipos",
                             icon: "rectangle.3.group.fill",
                             color: .purple

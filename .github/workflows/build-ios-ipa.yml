@@ -71,7 +71,7 @@ jobs:
                   {
                     "version": "1.6.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Nuevo centro Caché y Archivos: medidor de espacio libre real del iPhone, escáner y borrado directo de Descargas/temporales (.ZIP, .IPA, .TMP, PDFs), álbumes de redes sociales (TikTok, Instagram, Facebook, Telegram, CapCut) y guía con accesos directos para limpiar caché de otras apps.",
+                    "localizedDescription": "Agrupación de Personas por caras con Vision (y renombrado), nuevas categorías Tickets/Recibos y Productos (códigos de barras/empaques), escáner de Descargas/temporales, álbumes de redes sociales (TikTok/IG/FB/Telegram) y medidor de espacio real del iPhone.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

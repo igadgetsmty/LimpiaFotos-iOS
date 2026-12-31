@@ -9,6 +9,7 @@ import Vision
 private struct ImageAnalysisOutput {
     let quality: QualityMetrics
     let featurePrint: VNFeaturePrintObservation?
+    let faceFeaturePrint: VNFeaturePrintObservation?
     let category: ImageCategory
     let faceCount: Int
 }
@@ -17,6 +18,7 @@ private struct ImageAnalysisOutput {
 final class PhotoAnalyzer: ObservableObject {
     static let shared = PhotoAnalyzer()
     static let bgProcessingTaskIdentifier = "com.limpiafotos.app.scan"
+    private static let personNamesKey = "limpiafotos_person_names_v1"
 
     @Published var authorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published var isScanning: Bool = false
@@ -35,6 +37,9 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var itemsByCategory: [ImageCategory: [MediaItem]] = [:]
     @Published var whatsappItems: [MediaItem] = []
     @Published var socialAlbums: [SocialAlbumGroup] = []
+    @Published var personClusters: [PersonCluster] = []
+    @Published var isClusteringFaces: Bool = false
+    @Published var faceClusteringProgress: Double = 0
 
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
@@ -45,7 +50,10 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var cachedCountLoaded: Int = 0
 
     private var featurePrints: [String: VNFeaturePrintObservation] = [:]
+    private var facePrints: [String: VNFeaturePrintObservation] = [:]
     private var cachedSimilarGroupIds: [[String]] = []
+    private var cachedPersonClusterIds: [[String]] = []
+    private var customPersonNames: [String: String] = (UserDefaults.standard.dictionary(forKey: "limpiafotos_person_names_v1") as? [String: String]) ?? [:]
     private var whatsappAssetIds = Set<String>()
     private var socialAlbumAssetMap: [String: Set<String>] = [:]
     private var deletedIds = Set<String>()
@@ -153,7 +161,59 @@ final class PhotoAnalyzer: ObservableObject {
 
     func saveCacheCheckpoint() {
         guard !allItems.isEmpty else { return }
-        AnalysisCache.save(items: allItems, similarGroups: similarGroups)
+        AnalysisCache.save(items: allItems, similarGroups: similarGroups, personClusters: personClusters)
+    }
+
+    func renamePersonCluster(representativeId: String, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            customPersonNames.removeValue(forKey: representativeId)
+        } else {
+            customPersonNames[representativeId] = trimmed
+        }
+        UserDefaults.standard.set(customPersonNames, forKey: Self.personNamesKey)
+        recomputeGroups()
+    }
+
+    /// Runs on-device face embedding extraction ONLY for photos in `.people` that do not yet have a face embedding.
+    func clusterFacesOnDemand() async {
+        guard !isClusteringFaces else { return }
+        let peopleItems = itemsByCategory[.people] ?? []
+        let pending = peopleItems.filter { facePrints[$0.id] == nil }
+        guard !pending.isEmpty else {
+            recomputeGroups()
+            return
+        }
+
+        isClusteringFaces = true
+        faceClusteringProgress = 0.01
+        defer {
+            isClusteringFaces = false
+            faceClusteringProgress = 1.0
+        }
+
+        var localFacePrints = facePrints
+        let total = pending.count
+        for (idx, item) in pending.enumerated() {
+            if deletedIds.contains(item.id) { continue }
+            if let cgImage = await Self.requestAnalysisCGImage(for: item.asset) {
+                let fp = await Task.detached(priority: .userInitiated) { () -> VNFeaturePrintObservation? in
+                    autoreleasepool {
+                        Self.extractPrimaryFaceFeaturePrint(from: cgImage)
+                    }
+                }.value
+                if let fp {
+                    localFacePrints[item.id] = fp
+                }
+            }
+            if idx % 6 == 0 || idx == total - 1 {
+                faceClusteringProgress = Double(idx + 1) / Double(total)
+            }
+        }
+
+        facePrints = localFacePrints
+        recomputeGroups()
+        saveCacheCheckpoint()
     }
 
     /// Called when the user switches apps or locks the screen: requests extended iOS background time,
@@ -250,7 +310,9 @@ final class PhotoAnalyzer: ObservableObject {
         if forceFullRescan {
             AnalysisCache.clear()
             featurePrints.removeAll()
+            facePrints.removeAll()
             cachedSimilarGroupIds.removeAll()
+            cachedPersonClusterIds.removeAll()
             cachedCountLoaded = 0
         }
         UIApplication.shared.isIdleTimerDisabled = true
@@ -270,6 +332,9 @@ final class PhotoAnalyzer: ObservableObject {
         let cachedRecords = cachePayload?.records ?? [:]
         if let savedGroups = cachePayload?.similarGroupIds {
             cachedSimilarGroupIds = savedGroups
+        }
+        if let savedPeople = cachePayload?.personClusterIds {
+            cachedPersonClusterIds = savedPeople
         }
 
         // Phase 1A: Instant PHAsset fetch + WhatsApp & social app album IDs (~0.2s even for 50,000 items)
@@ -498,6 +563,7 @@ final class PhotoAnalyzer: ObservableObject {
         if !pendingImageIndices.isEmpty {
             let totalPending = pendingImageIndices.count
             var prints = featurePrints
+            var localFacePrints = facePrints
             prints.reserveCapacity(prints.count + totalPending)
 
             statusMessage = "Clasificando y analizando fotos (0/\(totalPending))..."
@@ -529,6 +595,9 @@ final class PhotoAnalyzer: ObservableObject {
                     if let fp = analysis.featurePrint {
                         prints[item.id] = fp
                     }
+                    if let ffp = analysis.faceFeaturePrint {
+                        localFacePrints[item.id] = ffp
+                    }
                 } else {
                     // Asset image unavailable locally (e.g. iCloud-only without cached thumb)
                     workingItems[idx].category = item.isScreenshot ? .screenshots : .other
@@ -542,18 +611,20 @@ final class PhotoAnalyzer: ObservableObject {
                 // Publish results & checkpoint cache every 250 photos so closing the app never loses progress
                 if step > 0 && step % 250 == 0 {
                     featurePrints = prints.filter { !deletedIds.contains($0.key) }
+                    facePrints = localFacePrints.filter { !deletedIds.contains($0.key) }
                     publishWorkingItems(workingItems, settings: currentSettings)
-                    AnalysisCache.save(items: allItems, similarGroups: similarGroups)
+                    saveCacheCheckpoint()
                 }
             }
 
             featurePrints = prints.filter { !deletedIds.contains($0.key) }
+            facePrints = localFacePrints.filter { !deletedIds.contains($0.key) }
         }
 
         progress = 0.96
         statusMessage = "Guardando resultados..."
         publishWorkingItems(workingItems, settings: currentSettings)
-        AnalysisCache.save(items: allItems, similarGroups: similarGroups)
+        saveCacheCheckpoint()
 
         progress = 1.0
         statusMessage = scanCancelled
@@ -770,6 +841,79 @@ final class PhotoAnalyzer: ObservableObject {
         _ = byId
         builtSocial.sort { $0.totalBytes > $1.totalBytes }
         socialAlbums = builtSocial
+
+        // 5. Face-based Person Clusters (greedy prototype clustering O(N*K), zero transitive chaining)
+        personClusters = buildPersonClusters(from: updated, indexById: indexById)
+    }
+
+    private func buildPersonClusters(from updated: [MediaItem], indexById: [String: Int]) -> [PersonCluster] {
+        var clustersRaw: [[String]] = []
+        var usedIds = Set<String>()
+
+        // Live face embeddings first (sorted highest quality/sharpness first so cluster prototype is a crisp face)
+        let faceCandidates = updated
+            .filter { !$0.isVideo && facePrints[$0.id] != nil }
+            .sorted { ($0.qualityScore, $0.sharpness) > ($1.qualityScore, $1.sharpness) }
+
+        if !faceCandidates.isEmpty {
+            let faceThreshold: Float = 0.62
+            var prototypes: [(repId: String, fp: VNFeaturePrintObservation, members: [String])] = []
+
+            for item in faceCandidates {
+                guard let fp = facePrints[item.id] else { continue }
+                var bestProtoIdx: Int?
+                var bestDist: Float = faceThreshold
+
+                for pIdx in prototypes.indices {
+                    var dist: Float = 999
+                    if (try? prototypes[pIdx].fp.computeDistance(&dist, to: fp)) != nil, dist < bestDist {
+                        bestDist = dist
+                        bestProtoIdx = pIdx
+                    }
+                }
+
+                if let matched = bestProtoIdx {
+                    prototypes[matched].members.append(item.id)
+                } else {
+                    prototypes.append((repId: item.id, fp: fp, members: [item.id]))
+                }
+            }
+
+            for proto in prototypes {
+                clustersRaw.append(proto.members)
+                usedIds.formUnion(proto.members)
+            }
+        }
+
+        // Merge cached face clusters for items loaded from disk cache
+        for rawGroup in cachedPersonClusterIds {
+            let liveIds = rawGroup.filter { !usedIds.contains($0) && indexById[$0] != nil }
+            guard !liveIds.isEmpty else { continue }
+            clustersRaw.append(liveIds)
+            usedIds.formUnion(liveIds)
+        }
+
+        // Sort largest person clusters first (most photos of that person at the top)
+        clustersRaw.sort { $0.count > $1.count }
+
+        var built: [PersonCluster] = []
+        for (idx, memberIds) in clustersRaw.enumerated() {
+            guard let repId = memberIds.first else { continue }
+            let totalB = memberIds.reduce(Int64(0)) { acc, id in
+                guard let pos = indexById[id] else { return acc }
+                return acc + updated[pos].sizeBytes
+            }
+            let customName = customPersonNames[repId]
+            let label = customName ?? "Persona \(idx + 1)"
+            built.append(PersonCluster(
+                id: "person_\(repId)",
+                representativeItemId: repId,
+                displayName: label,
+                itemIds: memberIds,
+                totalBytes: totalB
+            ))
+        }
+        return built
     }
 
     private static func socialAlbumAppearance(for title: String) -> (String, Color) {
@@ -831,15 +975,19 @@ final class PhotoAnalyzer: ObservableObject {
             allItems.removeAll { deletedSet.contains($0.id) }
             for id in targetIds {
                 featurePrints.removeValue(forKey: id)
+                facePrints.removeValue(forKey: id)
             }
             cachedSimilarGroupIds = cachedSimilarGroupIds.map { group in
                 group.filter { !deletedSet.contains($0) }
             }.filter { $0.count >= 2 }
+            cachedPersonClusterIds = cachedPersonClusterIds.map { group in
+                group.filter { !deletedSet.contains($0) }
+            }.filter { !$0.isEmpty }
 
             clearTrashQueue()
             lastFreedBytes += bytesToFree
             recomputeGroups()
-            AnalysisCache.save(items: allItems, similarGroups: similarGroups)
+            saveCacheCheckpoint()
             return true
         } catch {
             errorMessage = "No se completó la eliminación: \(error.localizedDescription)"
@@ -921,19 +1069,35 @@ final class PhotoAnalyzer: ObservableObject {
         fpRequest.revision = VNGenerateImageFeaturePrintRequestRevision1
         let faceRequest = VNDetectFaceRectanglesRequest()
         let classifyRequest = VNClassifyImageRequest()
+        let barcodeRequest = VNDetectBarcodesRequest()
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        try? handler.perform([fpRequest, faceRequest, classifyRequest])
+        try? handler.perform([fpRequest, faceRequest, classifyRequest, barcodeRequest])
 
         let fp = fpRequest.results?.first as? VNFeaturePrintObservation
-        let faces = (faceRequest.results as? [VNFaceObservation])?.count ?? 0
+        let faceObservations = (faceRequest.results as? [VNFaceObservation]) ?? []
+        let faces = faceObservations.count
+        let hasBarcode = !((barcodeRequest.results as? [VNBarcodeObservation]) ?? []).isEmpty
 
         if isScreenshot {
-            return ImageAnalysisOutput(quality: quality, featurePrint: fp, category: .screenshots, faceCount: faces)
+            return ImageAnalysisOutput(
+                quality: quality,
+                featurePrint: fp,
+                faceFeaturePrint: nil,
+                category: .screenshots,
+                faceCount: faces
+            )
         }
 
         if faces > 0 {
-            return ImageAnalysisOutput(quality: quality, featurePrint: fp, category: .people, faceCount: faces)
+            let faceFP = extractFeaturePrintForLargestFace(cgImage: cgImage, observations: faceObservations)
+            return ImageAnalysisOutput(
+                quality: quality,
+                featurePrint: fp,
+                faceFeaturePrint: faceFP,
+                category: .people,
+                faceCount: faces
+            )
         }
 
         let observations = (classifyRequest.results as? [VNClassificationObservation])?
@@ -941,12 +1105,78 @@ final class PhotoAnalyzer: ObservableObject {
             .prefix(12) ?? []
         let labels = observations.map { $0.identifier.lowercased() }
 
-        let category = mapVisionLabelsToCategory(labels: labels, cgImage: cgImage)
-        return ImageAnalysisOutput(quality: quality, featurePrint: fp, category: category, faceCount: faces)
+        let category = mapVisionLabelsToCategory(labels: labels, hasBarcode: hasBarcode, cgImage: cgImage)
+        return ImageAnalysisOutput(
+            quality: quality,
+            featurePrint: fp,
+            faceFeaturePrint: nil,
+            category: category,
+            faceCount: faces
+        )
     }
 
-    nonisolated private static func mapVisionLabelsToCategory(labels: [String], cgImage: CGImage) -> ImageCategory {
-        let docHints = ["document", "receipt", "paper", "printed_page", "handwriting", "text", "diagram", "envelope", "card", "menu", "invoice", "whiteboard", "book_page", "newspaper", "magazine", "letter", "sign"]
+    nonisolated private static func extractPrimaryFaceFeaturePrint(from cgImage: CGImage) -> VNFeaturePrintObservation? {
+        let faceRequest = VNDetectFaceRectanglesRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        try? handler.perform([faceRequest])
+        let observations = (faceRequest.results as? [VNFaceObservation]) ?? []
+        return extractFeaturePrintForLargestFace(cgImage: cgImage, observations: observations)
+    }
+
+    nonisolated private static func extractFeaturePrintForLargestFace(
+        cgImage: CGImage,
+        observations: [VNFaceObservation]
+    ) -> VNFeaturePrintObservation? {
+        guard let largest = observations.max(by: {
+            ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height)
+        }) else {
+            return nil
+        }
+        guard largest.boundingBox.width * largest.boundingBox.height >= 0.008,
+              let cropped = cropFace(from: cgImage, boundingBox: largest.boundingBox) else {
+            return nil
+        }
+        let fpReq = VNGenerateImageFeaturePrintRequest()
+        fpReq.revision = VNGenerateImageFeaturePrintRequestRevision1
+        let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
+        try? handler.perform([fpReq])
+        return fpReq.results?.first as? VNFeaturePrintObservation
+    }
+
+    nonisolated private static func cropFace(from cgImage: CGImage, boundingBox: CGRect) -> CGImage? {
+        let imgW = CGFloat(cgImage.width)
+        let imgH = CGFloat(cgImage.height)
+        let rawW = boundingBox.width * imgW
+        let rawH = boundingBox.height * imgH
+        let marginX = rawW * 0.15
+        let marginY = rawH * 0.15
+        let x = max(0, boundingBox.origin.x * imgW - marginX)
+        let y = max(0, (1.0 - boundingBox.origin.y - boundingBox.height) * imgH - marginY)
+        let w = min(imgW - x, rawW + marginX * 2)
+        let h = min(imgH - y, rawH + marginY * 2)
+        guard w >= 18, h >= 18 else { return nil }
+        return cgImage.cropping(to: CGRect(x: x, y: y, width: w, height: h).integral)
+    }
+
+    nonisolated private static func mapVisionLabelsToCategory(
+        labels: [String],
+        hasBarcode: Bool,
+        cgImage: CGImage
+    ) -> ImageCategory {
+        let docHints = [
+            "document", "receipt", "paper", "printed_page", "handwriting", "text",
+            "diagram", "envelope", "card", "menu", "invoice", "whiteboard",
+            "book_page", "newspaper", "magazine", "letter", "sign", "bill", "ticket"
+        ]
+        let productHints = [
+            "product", "package", "packaging", "box", "carton", "bottle", "cosmetics",
+            "perfume", "electronics", "gadget", "laptop", "computer", "phone", "tablet",
+            "headphones", "watch", "shoe", "sneaker", "footwear", "clothing", "apparel",
+            "shirt", "jacket", "bag", "handbag", "backpack", "toy", "appliance",
+            "furniture", "tool", "merchandise", "retail", "shopping", "container",
+            "jar", "can", "sunglasses", "jewelry", "camera", "speaker", "keyboard",
+            "mouse", "controller", "hardware", "accessories", "luggage", "shelf"
+        ]
         let petHints = ["dog", "cat", "pet", "animal", "puppy", "kitten", "bird", "horse", "rabbit", "mammal", "wildlife", "canine", "feline"]
         let foodHints = ["food", "meal", "dish", "drink", "beverage", "coffee", "dessert", "fruit", "restaurant", "pizza", "burger", "cake", "cocktail", "wine", "beer", "breakfast", "bread", "meat", "seafood", "salad", "pasta", "taco", "sushi"]
         let sportHints = ["sport", "ball", "tennis", "soccer", "football", "basketball", "golf", "gym", "fitness", "stadium", "court", "vehicle", "car", "automobile", "motorcycle", "bicycle", "airplane", "boat", "train", "truck", "racing"]
@@ -957,14 +1187,19 @@ final class PhotoAnalyzer: ObservableObject {
             labels.contains { lbl in hints.contains { lbl.contains($0) } }
         }
 
-        // Check receipts / documents first (runs fast OCR only when image looks like text/paper)
-        if matches(docHints) {
+        // 1. Check Tickets & Receipts first (also check when barcode is present since receipts have barcodes!)
+        if matches(docHints) || hasBarcode {
             if looksLikeReceiptOrDocument(cgImage: cgImage) {
                 return .receipts
             }
-            if labels.contains(where: { $0.contains("document") || $0.contains("receipt") || $0.contains("printed_page") || $0.contains("handwriting") }) {
+            if labels.contains(where: { $0.contains("document") || $0.contains("receipt") || $0.contains("printed_page") || $0.contains("handwriting") || $0.contains("invoice") }) {
                 return .receipts
             }
+        }
+
+        // 2. Check Products (barcodes on packaging or retail product Vision labels)
+        if hasBarcode || matches(productHints) {
+            return .products
         }
 
         if matches(petHints) { return .pets }
@@ -986,9 +1221,10 @@ final class PhotoAnalyzer: ObservableObject {
         if results.count >= 5 { return true }
 
         let receiptKeywords = [
-            "total", "subtotal", "iva", "rfc", "factura", "recibo", "ticket",
-            "importe", "pago", "banco", "transferencia", "folio", "cuenta",
-            "mxn", "usd", "$", "cambio", "efectivo", "tarjeta", "comprobante"
+            "total", "subtotal", "iva", "rfc", "cfdi", "factura", "recibo", "ticket",
+            "importe", "pago", "banco", "transferencia", "folio", "cuenta", "sucursal",
+            "mxn", "usd", "$", "cambio", "efectivo", "tarjeta", "comprobante",
+            "autorizacion", "cajero", "oxxo", "walmart", "costco", "soriana", "heb"
         ]
         let combined = results
             .compactMap { $0.topCandidates(1).first?.string.lowercased() }

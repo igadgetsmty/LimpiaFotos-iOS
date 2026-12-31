@@ -14,6 +14,7 @@ enum MediaFlag: String, Hashable, CaseIterable {
 enum ImageCategory: String, Codable, Hashable, CaseIterable, Identifiable {
     case people = "people"
     case receipts = "receipts"
+    case products = "products"
     case screenshots = "screenshots"
     case pets = "pets"
     case food = "food"
@@ -26,7 +27,8 @@ enum ImageCategory: String, Codable, Hashable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .people: return "Personas / Caras"
-        case .receipts: return "Recibos y Docs"
+        case .receipts: return "Tickets y Recibos"
+        case .products: return "Productos"
         case .screenshots: return "Capturas"
         case .pets: return "Mascotas"
         case .food: return "Comida"
@@ -40,6 +42,7 @@ enum ImageCategory: String, Codable, Hashable, CaseIterable, Identifiable {
         switch self {
         case .people: return "person.2.fill"
         case .receipts: return "doc.text.fill"
+        case .products: return "shippingbox.fill"
         case .screenshots: return "iphone"
         case .pets: return "pawprint.fill"
         case .food: return "fork.knife"
@@ -53,6 +56,7 @@ enum ImageCategory: String, Codable, Hashable, CaseIterable, Identifiable {
         switch self {
         case .people: return .teal
         case .receipts: return .orange
+        case .products: return .purple
         case .screenshots: return .blue
         case .pets: return .brown
         case .food: return .pink
@@ -61,6 +65,14 @@ enum ImageCategory: String, Codable, Hashable, CaseIterable, Identifiable {
         case .other: return .gray
         }
     }
+}
+
+struct PersonCluster: Identifiable {
+    let id: String
+    let representativeItemId: String
+    let displayName: String
+    let itemIds: [String]
+    let totalBytes: Int64
 }
 
 struct MediaItem: Identifiable, Hashable {

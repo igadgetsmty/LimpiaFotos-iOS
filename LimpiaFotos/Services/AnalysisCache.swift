@@ -20,6 +20,7 @@ struct AnalysisCachePayload: Codable {
     let savedAt: Date
     let records: [String: CachedMediaRecord]
     let similarGroupIds: [[String]]
+    let personClusterIds: [[String]]?
 }
 
 enum AnalysisCache {
@@ -51,7 +52,11 @@ enum AnalysisCache {
         }
     }
 
-    static func save(items: [MediaItem], similarGroups: [SimilarGroup]) {
+    static func save(
+        items: [MediaItem],
+        similarGroups: [SimilarGroup],
+        personClusters: [PersonCluster] = []
+    ) {
         guard let url = cacheFileURL else { return }
         var records: [String: CachedMediaRecord] = [:]
         records.reserveCapacity(items.count)
@@ -75,7 +80,8 @@ enum AnalysisCache {
             schemaVersion: currentSchemaVersion,
             savedAt: Date(),
             records: records,
-            similarGroupIds: similarGroups.map(\.itemIds)
+            similarGroupIds: similarGroups.map(\.itemIds),
+            personClusterIds: personClusters.map(\.itemIds)
         )
         Task.detached(priority: .utility) {
             do {
