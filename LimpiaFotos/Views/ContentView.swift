@@ -120,7 +120,7 @@ struct ContentView: View {
                 .tag(AppTab.trash)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if analyzer.isScanning && analyzer.hasCompletedScan {
+            if analyzer.showScanningBanner && analyzer.hasCompletedScan {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text(analyzer.statusMessage)

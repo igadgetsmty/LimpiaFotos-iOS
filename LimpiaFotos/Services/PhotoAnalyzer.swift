@@ -22,6 +22,7 @@ final class PhotoAnalyzer: ObservableObject {
 
     @Published var authorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published var isScanning: Bool = false
+    @Published var showScanningBanner: Bool = false
     @Published var progress: Double = 0
     @Published var statusMessage: String = "Listo para analizar tu fototeca"
     @Published var errorMessage: String?
@@ -319,6 +320,7 @@ final class PhotoAnalyzer: ObservableObject {
         defer {
             UIApplication.shared.isIdleTimerDisabled = false
             isScanning = false
+            showScanningBanner = false
             endExtendedBackgroundExecution()
         }
 
@@ -433,7 +435,7 @@ final class PhotoAnalyzer: ObservableObject {
 
         cachedCountLoaded = reusedCount
 
-        // If we already loaded cached items, unlock the UI IMMEDIATELY (< 1s!)
+        // If we already loaded cached items, unlock the UI IMMEDIATELY (< 0.5s!)
         if reusedCount > 0 {
             let existingIds = Set(fetchedAssets.map(\.localIdentifier))
             trashQueue = trashQueue.intersection(existingIds)
@@ -443,6 +445,7 @@ final class PhotoAnalyzer: ObservableObject {
 
         // Fetch file sizes only for new uncached assets in batches
         if !uncachedAssets.isEmpty {
+            showScanningBanner = true
             let totalNew = uncachedAssets.count
             statusMessage = reusedCount > 0
                 ? "Leyendo \(totalNew) archivos nuevos..."
@@ -518,13 +521,12 @@ final class PhotoAnalyzer: ObservableObject {
         hasCompletedScan = true
 
         if scanCancelled {
-            AnalysisCache.save(items: allItems, similarGroups: similarGroups)
+            saveCacheCheckpoint()
             progress = 1.0
             return
         }
 
         // Phase 2: Exact duplicate detection (only hash candidates missing sha256)
-        statusMessage = "Buscando duplicados exactos..."
         let sizeBuckets = Dictionary(grouping: workingItems.indices.filter { workingItems[$0].sizeBytes > 0 && !workingItems[$0].isCloudOnly }) {
             workingItems[$0].sizeBytes
         }
@@ -533,22 +535,34 @@ final class PhotoAnalyzer: ObservableObject {
             .flatMap { $0 }
             .filter { workingItems[$0].sha256 == nil }
 
+        // Phase 3 candidates: only images not yet analyzed!
+        let pendingImageIndices = workingItems.indices.filter { !workingItems[$0].isVideo && !workingItems[$0].hasQualityAnalyzed }
+
+        // Fast-path exit: everything is already cached and nothing new needs analysis!
+        if uncachedAssets.isEmpty && dupCandidateIndices.isEmpty && pendingImageIndices.isEmpty {
+            progress = 1.0
+            statusMessage = "Listo (\(allItems.count) archivos en caché)"
+            return
+        }
+
+        showScanningBanner = true
+
         if !dupCandidateIndices.isEmpty {
+            statusMessage = "Buscando duplicados exactos..."
             let totalDupCands = dupCandidateIndices.count
             for (step, idx) in dupCandidateIndices.enumerated() {
                 if scanCancelled { break }
                 if deletedIds.contains(workingItems[idx].id) { continue }
                 let asset = workingItems[idx].asset
-                if let digest = await Self.computeSHA256(for: asset) {
-                    workingItems[idx].sha256 = digest
-                }
+                let digest = await Self.computeSHA256(for: asset)
+                workingItems[idx].sha256 = digest ?? "unavailable"
                 if step % 3 == 0 || step == totalDupCands - 1 {
                     progress = 0.25 + 0.20 * (Double(step + 1) / Double(totalDupCands))
                     statusMessage = "Duplicados (\(step + 1)/\(totalDupCands))..."
                 }
             }
             publishWorkingItems(workingItems, settings: currentSettings)
-            AnalysisCache.save(items: allItems, similarGroups: similarGroups)
+            saveCacheCheckpoint()
         }
         progress = 0.45
 
@@ -556,9 +570,6 @@ final class PhotoAnalyzer: ObservableObject {
             progress = 1.0
             return
         }
-
-        // Phase 3: Incremental Apple Vision analysis (only images not yet analyzed!)
-        let pendingImageIndices = workingItems.indices.filter { !workingItems[$0].isVideo && !workingItems[$0].hasQualityAnalyzed }
 
         if !pendingImageIndices.isEmpty {
             let totalPending = pendingImageIndices.count
@@ -599,7 +610,10 @@ final class PhotoAnalyzer: ObservableObject {
                         localFacePrints[item.id] = ffp
                     }
                 } else {
-                    // Asset image unavailable locally (e.g. iCloud-only without cached thumb)
+                    // Unavailable locally (e.g. iCloud-only): mark as processed with sentinel sharpness = -1
+                    // so we don't re-scan it on every app launch and don't flag it as blurry/dark.
+                    workingItems[idx].sharpness = -1
+                    workingItems[idx].hasQualityAnalyzed = true
                     workingItems[idx].category = item.isScreenshot ? .screenshots : .other
                 }
 
@@ -652,8 +666,9 @@ final class PhotoAnalyzer: ObservableObject {
                     updated[i].flags.insert(.heavyVideo)
                 }
             } else {
-                updated[i].isBlurry = updated[i].hasQualityAnalyzed && !updated[i].isScreenshot && updated[i].sharpness < cfg.blurThreshold
-                updated[i].isDark = updated[i].hasQualityAnalyzed && (updated[i].brightness < cfg.darkThreshold || updated[i].darkRatio > 0.80)
+                let hasRealMetrics = updated[i].hasQualityAnalyzed && updated[i].sharpness >= 0
+                updated[i].isBlurry = hasRealMetrics && !updated[i].isScreenshot && updated[i].sharpness < cfg.blurThreshold
+                updated[i].isDark = hasRealMetrics && (updated[i].brightness < cfg.darkThreshold || updated[i].darkRatio > 0.80)
                 if updated[i].isScreenshot {
                     updated[i].flags.insert(.screenshot)
                     updated[i].category = .screenshots
@@ -666,7 +681,7 @@ final class PhotoAnalyzer: ObservableObject {
         // 2. Exact duplicate groups by SHA-256
         var shaMap: [String: [Int]] = [:]
         for i in updated.indices {
-            if let sha = updated[i].sha256 {
+            if let sha = updated[i].sha256, sha != "unavailable" {
                 shaMap[sha, default: []].append(i)
             }
         }
