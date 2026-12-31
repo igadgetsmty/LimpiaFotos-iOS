@@ -260,6 +260,8 @@ struct SwipeView: View {
             filtered = flagged.isEmpty ? items : flagged
         case .all:
             filtered = items
+        case .receipts:
+            filtered = items.filter { $0.category == .receipts }
         case .blurryDark:
             filtered = items.filter { $0.isBlurry || $0.isDark }
         case .screenshots:

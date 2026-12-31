@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import SwiftUI
 
 enum MediaFlag: String, Hashable, CaseIterable {
     case duplicate = "Duplicado"
@@ -8,6 +9,58 @@ enum MediaFlag: String, Hashable, CaseIterable {
     case dark = "Oscura"
     case screenshot = "Captura"
     case heavyVideo = "Video pesado"
+}
+
+enum ImageCategory: String, Codable, Hashable, CaseIterable, Identifiable {
+    case people = "people"
+    case receipts = "receipts"
+    case screenshots = "screenshots"
+    case pets = "pets"
+    case food = "food"
+    case nature = "nature"
+    case sports = "sports"
+    case other = "other"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .people: return "Personas / Caras"
+        case .receipts: return "Recibos y Docs"
+        case .screenshots: return "Capturas"
+        case .pets: return "Mascotas"
+        case .food: return "Comida"
+        case .nature: return "Paisajes y Viajes"
+        case .sports: return "Deportes y Autos"
+        case .other: return "Otros"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .people: return "person.2.fill"
+        case .receipts: return "doc.text.fill"
+        case .screenshots: return "iphone"
+        case .pets: return "pawprint.fill"
+        case .food: return "fork.knife"
+        case .nature: return "mountain.2.fill"
+        case .sports: return "figure.run"
+        case .other: return "photo.on.rectangle"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .people: return .teal
+        case .receipts: return .orange
+        case .screenshots: return .blue
+        case .pets: return .brown
+        case .food: return .pink
+        case .nature: return .green
+        case .sports: return .indigo
+        case .other: return .gray
+        }
+    }
 }
 
 struct MediaItem: Identifiable, Hashable {
@@ -31,6 +84,8 @@ struct MediaItem: Identifiable, Hashable {
     var isBlurry: Bool = false
     var isDark: Bool = false
     var sha256: String?
+    var category: ImageCategory = .other
+    var faceCount: Int = 0
     var flags: Set<MediaFlag> = []
 
     var resolutionLabel: String {
@@ -84,6 +139,7 @@ struct AnalysisSettings {
 enum SwipeFilter: String, CaseIterable, Identifiable {
     case suggested = "Sugeridas"
     case all = "Todo"
+    case receipts = "Recibos/Docs"
     case blurryDark = "Borrosas/Oscuras"
     case screenshots = "Capturas"
     case videos = "Videos"

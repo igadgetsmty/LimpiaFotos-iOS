@@ -12,7 +12,8 @@ enum AppTab: Hashable {
 enum AnalyzeSection: String, CaseIterable, Identifiable {
     case duplicates = "Duplicados"
     case similar = "Similares"
-    case quality = "Borrosas/Capturas"
+    case categories = "Por tipo"
+    case quality = "Calidad"
 
     var id: String { rawValue }
 }
@@ -44,7 +45,7 @@ struct ContentView: View {
             if (analyzer.authorizationStatus == .authorized || analyzer.authorizationStatus == .limited)
                 && !analyzer.hasCompletedScan
                 && !analyzer.isScanning {
-                await analyzer.startScan()
+                await analyzer.startScan(forceFullRescan: false)
             }
         }
         .alert(
@@ -85,6 +86,8 @@ struct ContentView: View {
                         DuplicatesView()
                     case .similar:
                         SimilarView()
+                    case .categories:
+                        CategoriesView()
                     case .quality:
                         QualityView()
                     }

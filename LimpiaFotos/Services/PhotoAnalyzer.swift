@@ -4,6 +4,13 @@ import Photos
 import UIKit
 import Vision
 
+private struct ImageAnalysisOutput {
+    let quality: QualityMetrics
+    let featurePrint: VNFeaturePrintObservation?
+    let category: ImageCategory
+    let faceCount: Int
+}
+
 @MainActor
 final class PhotoAnalyzer: ObservableObject {
     @Published var authorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -20,6 +27,7 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var blurryItems: [MediaItem] = []
     @Published var darkItems: [MediaItem] = []
     @Published var screenshotItems: [MediaItem] = []
+    @Published var itemsByCategory: [ImageCategory: [MediaItem]] = [:]
 
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
@@ -27,8 +35,10 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var settings = AnalysisSettings()
     @Published var hasCompletedScan: Bool = false
     @Published var lastFreedBytes: Int64 = 0
+    @Published var cachedCountLoaded: Int = 0
 
     private var featurePrints: [String: VNFeaturePrintObservation] = [:]
+    private var cachedSimilarGroupIds: [[String]] = []
     private var deletedIds = Set<String>()
     private var scanCancelled: Bool = false
 
@@ -94,7 +104,7 @@ final class PhotoAnalyzer: ObservableObject {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         authorizationStatus = status
         if status == .authorized || status == .limited {
-            await startScan()
+            await startScan(forceFullRescan: false)
         }
     }
 
@@ -105,17 +115,23 @@ final class PhotoAnalyzer: ObservableObject {
     func stopScan() {
         scanCancelled = true
         statusMessage = "Análisis pausado (\(allItems.count) archivos)"
+        AnalysisCache.save(items: allItems, similarGroups: similarGroups)
     }
 
-    func startScan() async {
+    func startScan(forceFullRescan: Bool = false) async {
         guard !isScanning else { return }
         isScanning = true
         scanCancelled = false
         deletedIds.removeAll()
         progress = 0.01
         errorMessage = nil
-        statusMessage = "Abriendo fototeca..."
-        featurePrints.removeAll()
+        statusMessage = forceFullRescan ? "Reiniciando análisis completo..." : "Cargando memoria caché..."
+        if forceFullRescan {
+            AnalysisCache.clear()
+            featurePrints.removeAll()
+            cachedSimilarGroupIds.removeAll()
+            cachedCountLoaded = 0
+        }
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -124,7 +140,18 @@ final class PhotoAnalyzer: ObservableObject {
 
         let currentSettings = settings
 
-        // Phase 1A: Instant PHAsset fetch (fast metadata only, ~0.2s even for 50,000 items)
+        // Phase 0: Load disk cache (preserves prior scan across app restarts and IPA updates)
+        let cachePayload: AnalysisCachePayload? = forceFullRescan ? nil : await Task.detached(priority: .userInitiated) {
+            AnalysisCache.load()
+        }.value
+
+        let cachedRecords = cachePayload?.records ?? [:]
+        if let savedGroups = cachePayload?.similarGroupIds {
+            cachedSimilarGroupIds = savedGroups
+        }
+
+        // Phase 1A: Instant PHAsset fetch (~0.2s even for 50,000 items)
+        statusMessage = "Leyendo catálogo de Fotos..."
         let fetchedAssets: [PHAsset] = await Task.detached(priority: .userInitiated) {
             let fetchOptions = PHFetchOptions()
             fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
@@ -149,83 +176,146 @@ final class PhotoAnalyzer: ObservableObject {
             return
         }
 
-        // Phase 1B: Read real file sizes in batches with LIVE progress (2% -> 25%)
-        statusMessage = "Leyendo tamaños (0/\(totalAssets))..."
+        // Phase 1B: Hydrate from cache instantly; only query PHAssetResource for brand-new assets
         var workingItems: [MediaItem] = []
         workingItems.reserveCapacity(totalAssets)
+        var uncachedAssets: [PHAsset] = []
+        uncachedAssets.reserveCapacity(totalAssets)
+        var reusedCount = 0
 
-        let batchSize = 200
-        var offset = 0
-        while offset < totalAssets {
-            if scanCancelled { break }
-            let end = min(offset + batchSize, totalAssets)
-            let slice = Array(fetchedAssets[offset..<end])
-
-            let batchItems: [MediaItem] = await Task.detached(priority: .userInitiated) {
-                var out: [MediaItem] = []
-                out.reserveCapacity(slice.count)
-                let sizeSel = NSSelectorFromString("fileSize")
-                let localSel = NSSelectorFromString("locallyAvailable")
-                autoreleasepool {
-                    for asset in slice {
-                        let resources = PHAssetResource.assetResources(for: asset)
-                        let primary = resources.first(where: {
-                            $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo
-                        }) ?? resources.first
-
-                        let size: Int64 = {
-                            guard let p = primary, p.responds(to: sizeSel) else { return 0 }
-                            return (p.value(forKey: "fileSize") as? Int64) ?? 0
-                        }()
-                        let isCloudOnly: Bool = {
-                            guard let p = primary, p.responds(to: localSel) else { return false }
-                            return !((p.value(forKey: "locallyAvailable") as? Bool) ?? true)
-                        }()
-                        let fname = primary?.originalFilename ?? (asset.mediaType == .video ? "Video.MOV" : "Foto.HEIC")
-                        let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
-
-                        out.append(MediaItem(
-                            id: asset.localIdentifier,
-                            asset: asset,
-                            filename: fname,
-                            isVideo: asset.mediaType == .video,
-                            sizeBytes: size,
-                            pixelWidth: asset.pixelWidth,
-                            pixelHeight: asset.pixelHeight,
-                            duration: asset.duration,
-                            creationDate: asset.creationDate,
-                            isScreenshot: isShot,
-                            isCloudOnly: isCloudOnly
-                        ))
-                    }
-                }
-                return out
-            }.value
-
-            workingItems.append(contentsOf: batchItems)
-            offset = end
-            progress = 0.02 + 0.23 * (Double(offset) / Double(totalAssets))
-            statusMessage = "Leyendo tamaños (\(offset)/\(totalAssets))..."
+        for asset in fetchedAssets {
+            let id = asset.localIdentifier
+            let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
+            if let rec = cachedRecords[id] {
+                var item = MediaItem(
+                    id: id,
+                    asset: asset,
+                    filename: rec.filename,
+                    isVideo: asset.mediaType == .video,
+                    sizeBytes: rec.sizeBytes,
+                    pixelWidth: asset.pixelWidth,
+                    pixelHeight: asset.pixelHeight,
+                    duration: asset.duration,
+                    creationDate: asset.creationDate,
+                    isScreenshot: isShot,
+                    isCloudOnly: rec.isCloudOnly
+                )
+                item.sha256 = rec.sha256
+                item.sharpness = rec.sharpness
+                item.brightness = rec.brightness
+                item.darkRatio = rec.darkRatio
+                item.qualityScore = rec.qualityScore
+                item.hasQualityAnalyzed = rec.hasQualityAnalyzed
+                item.category = rec.category
+                item.faceCount = rec.faceCount
+                workingItems.append(item)
+                reusedCount += 1
+            } else {
+                uncachedAssets.append(asset)
+            }
         }
 
-        // Unlock full UI IMMEDIATELY so the user can already review Heavy Videos, Screenshots & Swipe
-        // while exact duplicates & Apple Vision run progressively in the background!
+        cachedCountLoaded = reusedCount
+
+        // If we already loaded cached items, unlock the UI IMMEDIATELY (< 1s!)
+        if reusedCount > 0 {
+            let existingIds = Set(fetchedAssets.map(\.localIdentifier))
+            trashQueue = trashQueue.intersection(existingIds)
+            publishWorkingItems(workingItems, settings: currentSettings)
+            hasCompletedScan = true
+        }
+
+        // Fetch file sizes only for new uncached assets in batches
+        if !uncachedAssets.isEmpty {
+            let totalNew = uncachedAssets.count
+            statusMessage = reusedCount > 0
+                ? "Leyendo \(totalNew) archivos nuevos..."
+                : "Leyendo tamaños (0/\(totalNew))..."
+
+            let batchSize = 200
+            var offset = 0
+            while offset < totalNew {
+                if scanCancelled { break }
+                let end = min(offset + batchSize, totalNew)
+                let slice = Array(uncachedAssets[offset..<end])
+
+                let batchItems: [MediaItem] = await Task.detached(priority: .userInitiated) {
+                    var out: [MediaItem] = []
+                    out.reserveCapacity(slice.count)
+                    let sizeSel = NSSelectorFromString("fileSize")
+                    let localSel = NSSelectorFromString("locallyAvailable")
+                    autoreleasepool {
+                        for asset in slice {
+                            let resources = PHAssetResource.assetResources(for: asset)
+                            let primary = resources.first(where: {
+                                $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo
+                            }) ?? resources.first
+
+                            let size: Int64 = {
+                                guard let p = primary, p.responds(to: sizeSel) else { return 0 }
+                                return (p.value(forKey: "fileSize") as? Int64) ?? 0
+                            }()
+                            let isCloudOnly: Bool = {
+                                guard let p = primary, p.responds(to: localSel) else { return false }
+                                return !((p.value(forKey: "locallyAvailable") as? Bool) ?? true)
+                            }()
+                            let fname = primary?.originalFilename ?? (asset.mediaType == .video ? "Video.MOV" : "Foto.HEIC")
+                            let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
+
+                            var item = MediaItem(
+                                id: asset.localIdentifier,
+                                asset: asset,
+                                filename: fname,
+                                isVideo: asset.mediaType == .video,
+                                sizeBytes: size,
+                                pixelWidth: asset.pixelWidth,
+                                pixelHeight: asset.pixelHeight,
+                                duration: asset.duration,
+                                creationDate: asset.creationDate,
+                                isScreenshot: isShot,
+                                isCloudOnly: isCloudOnly
+                            )
+                            if isShot {
+                                item.category = .screenshots
+                            }
+                            out.append(item)
+                        }
+                    }
+                    return out
+                }.value
+
+                workingItems.append(contentsOf: batchItems)
+                offset = end
+                progress = 0.02 + 0.23 * (Double(offset) / Double(totalNew))
+                statusMessage = reusedCount > 0
+                    ? "Archivos nuevos (\(offset)/\(totalNew))..."
+                    : "Leyendo tamaños (\(offset)/\(totalNew))..."
+            }
+        }
+
+        // Keep newest-first ordering
+        workingItems.sort { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+
         let existingIds = Set(workingItems.map(\.id))
         trashQueue = trashQueue.intersection(existingIds)
         publishWorkingItems(workingItems, settings: currentSettings)
         hasCompletedScan = true
 
         if scanCancelled {
+            AnalysisCache.save(items: allItems, similarGroups: similarGroups)
             progress = 1.0
             return
         }
 
-        // Phase 2: Exact duplicate detection (group by exact fileSize > 0, then stream SHA-256)
+        // Phase 2: Exact duplicate detection (only hash candidates missing sha256)
         statusMessage = "Buscando duplicados exactos..."
         let sizeBuckets = Dictionary(grouping: workingItems.indices.filter { workingItems[$0].sizeBytes > 0 && !workingItems[$0].isCloudOnly }) {
             workingItems[$0].sizeBytes
         }
-        let dupCandidateIndices = sizeBuckets.values.filter { $0.count >= 2 }.flatMap { $0 }
+        let dupCandidateIndices = sizeBuckets.values
+            .filter { $0.count >= 2 }
+            .flatMap { $0 }
+            .filter { workingItems[$0].sha256 == nil }
 
         if !dupCandidateIndices.isEmpty {
             let totalDupCands = dupCandidateIndices.count
@@ -242,6 +332,7 @@ final class PhotoAnalyzer: ObservableObject {
                 }
             }
             publishWorkingItems(workingItems, settings: currentSettings)
+            AnalysisCache.save(items: allItems, similarGroups: similarGroups)
         }
         progress = 0.45
 
@@ -250,62 +341,73 @@ final class PhotoAnalyzer: ObservableObject {
             return
         }
 
-        // Phase 3: Progressive image analysis (Apple Vision feature print + sharpness + brightness)
-        let imageIndices = workingItems.indices.filter { !workingItems[$0].isVideo }
-        let totalImages = max(1, imageIndices.count)
-        var prints: [String: VNFeaturePrintObservation] = [:]
-        prints.reserveCapacity(imageIndices.count)
+        // Phase 3: Incremental Apple Vision analysis (only images not yet analyzed!)
+        let pendingImageIndices = workingItems.indices.filter { !workingItems[$0].isVideo && !workingItems[$0].hasQualityAnalyzed }
 
-        statusMessage = "Analizando nitidez y ráfagas (0/\(imageIndices.count))..."
-        for (step, idx) in imageIndices.enumerated() {
-            if scanCancelled { break }
-            let item = workingItems[idx]
-            if deletedIds.contains(item.id) { continue }
-            if let cgImage = await Self.requestAnalysisCGImage(for: item.asset) {
-                let metrics = await Task.detached(priority: .utility) { () -> (QualityMetrics, VNFeaturePrintObservation?) in
-                    autoreleasepool {
-                        let q = ImageQualityMetrics.evaluate(cgImage: cgImage)
-                        let fp = Self.computeFeaturePrint(cgImage: cgImage)
-                        return (q, fp)
+        if !pendingImageIndices.isEmpty {
+            let totalPending = pendingImageIndices.count
+            var prints = featurePrints
+            prints.reserveCapacity(prints.count + totalPending)
+
+            statusMessage = "Clasificando y analizando fotos (0/\(totalPending))..."
+            for (step, idx) in pendingImageIndices.enumerated() {
+                if scanCancelled { break }
+                let item = workingItems[idx]
+                if deletedIds.contains(item.id) { continue }
+
+                if let cgImage = await Self.requestAnalysisCGImage(for: item.asset) {
+                    let isShot = item.isScreenshot
+                    let analysis = await Task.detached(priority: .utility) { () -> ImageAnalysisOutput in
+                        autoreleasepool {
+                            Self.analyzeSingleImage(cgImage: cgImage, isScreenshot: isShot)
+                        }
+                    }.value
+
+                    workingItems[idx].sharpness = analysis.quality.sharpness
+                    workingItems[idx].brightness = analysis.quality.brightness
+                    workingItems[idx].darkRatio = analysis.quality.darkRatio
+                    workingItems[idx].hasQualityAnalyzed = true
+                    workingItems[idx].category = analysis.category
+                    workingItems[idx].faceCount = analysis.faceCount
+                    workingItems[idx].qualityScore = ImageQualityMetrics.qualityScore(
+                        sharpness: analysis.quality.sharpness,
+                        width: item.pixelWidth,
+                        height: item.pixelHeight,
+                        brightness: analysis.quality.brightness
+                    )
+                    if let fp = analysis.featurePrint {
+                        prints[item.id] = fp
                     }
-                }.value
+                } else {
+                    // Asset image unavailable locally (e.g. iCloud-only without cached thumb)
+                    workingItems[idx].category = item.isScreenshot ? .screenshots : .other
+                }
 
-                workingItems[idx].sharpness = metrics.0.sharpness
-                workingItems[idx].brightness = metrics.0.brightness
-                workingItems[idx].darkRatio = metrics.0.darkRatio
-                workingItems[idx].hasQualityAnalyzed = true
-                workingItems[idx].qualityScore = ImageQualityMetrics.qualityScore(
-                    sharpness: metrics.0.sharpness,
-                    width: item.pixelWidth,
-                    height: item.pixelHeight,
-                    brightness: metrics.0.brightness
-                )
-                if let fp = metrics.1 {
-                    prints[item.id] = fp
+                if step % 12 == 0 || step == totalPending - 1 {
+                    progress = 0.45 + 0.50 * (Double(step + 1) / Double(totalPending))
+                    statusMessage = "Analizando fotos (\(step + 1)/\(totalPending))..."
+                }
+
+                // Publish results & checkpoint cache every 250 photos so closing the app never loses progress
+                if step > 0 && step % 250 == 0 {
+                    featurePrints = prints.filter { !deletedIds.contains($0.key) }
+                    publishWorkingItems(workingItems, settings: currentSettings)
+                    AnalysisCache.save(items: allItems, similarGroups: similarGroups)
                 }
             }
 
-            if step % 15 == 0 || step == imageIndices.count - 1 {
-                progress = 0.45 + 0.50 * (Double(step + 1) / Double(totalImages))
-                statusMessage = "Analizando fotos (\(step + 1)/\(imageIndices.count))..."
-            }
-
-            // Publish intermediate results every 250 photos so Similares & Borrosas fill live
-            if step > 0 && step % 250 == 0 {
-                featurePrints = prints.filter { !deletedIds.contains($0.key) }
-                publishWorkingItems(workingItems, settings: currentSettings)
-            }
+            featurePrints = prints.filter { !deletedIds.contains($0.key) }
         }
 
-        featurePrints = prints.filter { !deletedIds.contains($0.key) }
         progress = 0.96
-        statusMessage = "Agrupando resultados..."
+        statusMessage = "Guardando resultados..."
         publishWorkingItems(workingItems, settings: currentSettings)
+        AnalysisCache.save(items: allItems, similarGroups: similarGroups)
 
         progress = 1.0
         statusMessage = scanCancelled
-            ? "Análisis detenido (\(allItems.count) archivos)"
-            : "Análisis completado (\(allItems.count) archivos)"
+            ? "Análisis pausado (\(allItems.count) archivos)"
+            : "Listo (\(allItems.count) archivos analizados)"
     }
 
     private func publishWorkingItems(_ items: [MediaItem], settings: AnalysisSettings) {
@@ -313,7 +415,7 @@ final class PhotoAnalyzer: ObservableObject {
         recomputeGroups(using: settings)
     }
 
-    /// Recomputes duplicates, Vision similarity clusters, and quality flags immediately when user adjusts sliders.
+    /// Recomputes duplicates, Vision similarity clusters, quality flags, and smart categories.
     func recomputeGroups(using customSettings: AnalysisSettings? = nil) {
         let cfg = customSettings ?? settings
         var updated = allItems.filter { !deletedIds.contains($0.id) }
@@ -329,7 +431,10 @@ final class PhotoAnalyzer: ObservableObject {
             } else {
                 updated[i].isBlurry = updated[i].hasQualityAnalyzed && !updated[i].isScreenshot && updated[i].sharpness < cfg.blurThreshold
                 updated[i].isDark = updated[i].hasQualityAnalyzed && (updated[i].brightness < cfg.darkThreshold || updated[i].darkRatio > 0.80)
-                if updated[i].isScreenshot { updated[i].flags.insert(.screenshot) }
+                if updated[i].isScreenshot {
+                    updated[i].flags.insert(.screenshot)
+                    updated[i].category = .screenshots
+                }
                 if updated[i].isBlurry { updated[i].flags.insert(.blurry) }
                 if updated[i].isDark { updated[i].flags.insert(.dark) }
             }
@@ -367,7 +472,11 @@ final class PhotoAnalyzer: ObservableObject {
         }
         dGroups.sort { $0.wastedBytes > $1.wastedBytes }
 
-        // 3. Visually similar / burst photo clusters via Vision feature prints
+        // 3. Visually similar / burst photo clusters (from live Vision prints + persisted cached groups)
+        let indexById = Dictionary(uniqueKeysWithValues: updated.enumerated().map { ($0.element.id, $0.offset) })
+        var sGroups: [SimilarGroup] = []
+        var usedInNewClusters = Set<String>()
+
         var seenSha = Set<String>()
         var candIndices: [Int] = []
         for i in updated.indices {
@@ -380,42 +489,71 @@ final class PhotoAnalyzer: ObservableObject {
         }
 
         let n = candIndices.count
-        var parent = Array(0..<n)
-        func find(_ x: Int) -> Int {
-            var cur = x
-            while parent[cur] != cur {
-                parent[cur] = parent[parent[cur]]
-                cur = parent[cur]
+        if n >= 2 {
+            var parent = Array(0..<n)
+            func find(_ x: Int) -> Int {
+                var cur = x
+                while parent[cur] != cur {
+                    parent[cur] = parent[parent[cur]]
+                    cur = parent[cur]
+                }
+                return cur
             }
-            return cur
-        }
-        func union(_ a: Int, _ b: Int) {
-            let ra = find(a), rb = find(b)
-            if ra != rb { parent[rb] = ra }
-        }
+            func union(_ a: Int, _ b: Int) {
+                let ra = find(a), rb = find(b)
+                if ra != rb { parent[rb] = ra }
+            }
 
-        // Compare all pairs for <= 800 photos; use chronological window ±120 for massive libraries
-        let windowLimit = n <= 800 ? n : 120
-        for i in 0..<n {
-            guard let fpA = featurePrints[updated[candIndices[i]].id] else { continue }
-            let upper = min(n, i + 1 + windowLimit)
-            for j in (i + 1)..<upper {
-                guard let fpB = featurePrints[updated[candIndices[j]].id] else { continue }
-                var dist: Float = 999
-                if (try? fpA.computeDistance(&dist, to: fpB)) != nil, dist <= cfg.similarityThreshold {
-                    union(i, j)
+            let windowLimit = n <= 800 ? n : 120
+            for i in 0..<n {
+                guard let fpA = featurePrints[updated[candIndices[i]].id] else { continue }
+                let upper = min(n, i + 1 + windowLimit)
+                for j in (i + 1)..<upper {
+                    guard let fpB = featurePrints[updated[candIndices[j]].id] else { continue }
+                    var dist: Float = 999
+                    if (try? fpA.computeDistance(&dist, to: fpB)) != nil, dist <= cfg.similarityThreshold {
+                        union(i, j)
+                    }
                 }
             }
+
+            var clusterBuckets: [Int: [Int]] = [:]
+            for i in 0..<n {
+                clusterBuckets[find(i), default: []].append(candIndices[i])
+            }
+
+            for (root, memberIndices) in clusterBuckets where memberIndices.count >= 2 {
+                let ranked = memberIndices.sorted { a, b in
+                    if updated[a].qualityScore != updated[b].qualityScore {
+                        return updated[a].qualityScore > updated[b].qualityScore
+                    }
+                    return updated[a].sharpness > updated[b].sharpness
+                }
+                let bestId = updated[ranked[0]].id
+                var reclaim: Int64 = 0
+                for idx in ranked.dropFirst() {
+                    updated[idx].flags.insert(.similar)
+                    reclaim += updated[idx].sizeBytes
+                }
+                let ids = ranked.map { updated[$0].id }
+                usedInNewClusters.formUnion(ids)
+                sGroups.append(SimilarGroup(
+                    id: "sim_\(root)",
+                    bestItemId: bestId,
+                    reclaimableBytes: reclaim,
+                    itemIds: ids
+                ))
+            }
         }
 
-        var clusterBuckets: [Int: [Int]] = [:]
-        for i in 0..<n {
-            clusterBuckets[find(i), default: []].append(candIndices[i])
-        }
-
-        var sGroups: [SimilarGroup] = []
-        for (root, memberIndices) in clusterBuckets where memberIndices.count >= 2 {
-            let ranked = memberIndices.sorted { a, b in
+        // Preserve cached similar groups for assets loaded from disk cache
+        for (cIdx, rawIds) in cachedSimilarGroupIds.enumerated() {
+            let validIndices = rawIds.compactMap { id -> Int? in
+                guard !usedInNewClusters.contains(id), let idx = indexById[id] else { return nil }
+                return idx
+            }
+            guard validIndices.count >= 2 else { continue }
+            let ranked = validIndices.sorted { a, b in
                 if updated[a].qualityScore != updated[b].qualityScore {
                     return updated[a].qualityScore > updated[b].qualityScore
                 }
@@ -428,13 +566,23 @@ final class PhotoAnalyzer: ObservableObject {
                 reclaim += updated[idx].sizeBytes
             }
             sGroups.append(SimilarGroup(
-                id: "sim_\(root)",
+                id: "csim_\(cIdx)",
                 bestItemId: bestId,
                 reclaimableBytes: reclaim,
                 itemIds: ranked.map { updated[$0].id }
             ))
         }
+
         sGroups.sort { $0.reclaimableBytes > $1.reclaimableBytes }
+
+        // 4. Smart image categories map
+        var catMap: [ImageCategory: [MediaItem]] = [:]
+        for cat in ImageCategory.allCases {
+            catMap[cat] = []
+        }
+        for item in updated where !item.isVideo {
+            catMap[item.category, default: []].append(item)
+        }
 
         allItems = updated
         itemsById = Dictionary(uniqueKeysWithValues: updated.map { ($0.id, $0) })
@@ -444,6 +592,7 @@ final class PhotoAnalyzer: ObservableObject {
         blurryItems = updated.filter { $0.isBlurry }
         darkItems = updated.filter { $0.isDark }
         screenshotItems = updated.filter { $0.isScreenshot }
+        itemsByCategory = catMap
     }
 
     // MARK: - Safe Trash Queue & Native PhotoKit Deletion
@@ -494,9 +643,14 @@ final class PhotoAnalyzer: ObservableObject {
             for id in targetIds {
                 featurePrints.removeValue(forKey: id)
             }
+            cachedSimilarGroupIds = cachedSimilarGroupIds.map { group in
+                group.filter { !deletedSet.contains($0) }
+            }.filter { $0.count >= 2 }
+
             clearTrashQueue()
             lastFreedBytes += bytesToFree
             recomputeGroups()
+            AnalysisCache.save(items: allItems, similarGroups: similarGroups)
             return true
         } catch {
             errorMessage = "No se completó la eliminación: \(error.localizedDescription)"
@@ -571,15 +725,86 @@ final class PhotoAnalyzer: ObservableObject {
         }
     }
 
-    nonisolated private static func computeFeaturePrint(cgImage: CGImage) -> VNFeaturePrintObservation? {
-        let request = VNGenerateImageFeaturePrintRequest()
-        request.revision = VNGenerateImageFeaturePrintRequestRevision1
+    nonisolated private static func analyzeSingleImage(cgImage: CGImage, isScreenshot: Bool) -> ImageAnalysisOutput {
+        let quality = ImageQualityMetrics.evaluate(cgImage: cgImage)
+
+        let fpRequest = VNGenerateImageFeaturePrintRequest()
+        fpRequest.revision = VNGenerateImageFeaturePrintRequestRevision1
+        let faceRequest = VNDetectFaceRectanglesRequest()
+        let classifyRequest = VNClassifyImageRequest()
+
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        do {
-            try handler.perform([request])
-            return request.results?.first as? VNFeaturePrintObservation
-        } catch {
-            return nil
+        try? handler.perform([fpRequest, faceRequest, classifyRequest])
+
+        let fp = fpRequest.results?.first as? VNFeaturePrintObservation
+        let faces = (faceRequest.results as? [VNFaceObservation])?.count ?? 0
+
+        if isScreenshot {
+            return ImageAnalysisOutput(quality: quality, featurePrint: fp, category: .screenshots, faceCount: faces)
         }
+
+        if faces > 0 {
+            return ImageAnalysisOutput(quality: quality, featurePrint: fp, category: .people, faceCount: faces)
+        }
+
+        let observations = (classifyRequest.results as? [VNClassificationObservation])?
+            .filter { $0.confidence >= 0.25 }
+            .prefix(12) ?? []
+        let labels = observations.map { $0.identifier.lowercased() }
+
+        let category = mapVisionLabelsToCategory(labels: labels, cgImage: cgImage)
+        return ImageAnalysisOutput(quality: quality, featurePrint: fp, category: category, faceCount: faces)
+    }
+
+    nonisolated private static func mapVisionLabelsToCategory(labels: [String], cgImage: CGImage) -> ImageCategory {
+        let docHints = ["document", "receipt", "paper", "printed_page", "handwriting", "text", "diagram", "envelope", "card", "menu", "invoice", "whiteboard", "book_page", "newspaper", "magazine", "letter", "sign"]
+        let petHints = ["dog", "cat", "pet", "animal", "puppy", "kitten", "bird", "horse", "rabbit", "mammal", "wildlife", "canine", "feline"]
+        let foodHints = ["food", "meal", "dish", "drink", "beverage", "coffee", "dessert", "fruit", "restaurant", "pizza", "burger", "cake", "cocktail", "wine", "beer", "breakfast", "bread", "meat", "seafood", "salad", "pasta", "taco", "sushi"]
+        let sportHints = ["sport", "ball", "tennis", "soccer", "football", "basketball", "golf", "gym", "fitness", "stadium", "court", "vehicle", "car", "automobile", "motorcycle", "bicycle", "airplane", "boat", "train", "truck", "racing"]
+        let natureHints = ["landscape", "nature", "beach", "ocean", "sea", "mountain", "forest", "sky", "sunset", "sunrise", "outdoor", "architecture", "cityscape", "building", "park", "garden", "lake", "river", "desert", "flower", "tree", "cloud", "water"]
+        let peopleHints = ["people", "person", "portrait", "crowd", "child", "baby", "adult", "human", "selfie", "wedding"]
+
+        func matches(_ hints: [String]) -> Bool {
+            labels.contains { lbl in hints.contains { lbl.contains($0) } }
+        }
+
+        // Check receipts / documents first (runs fast OCR only when image looks like text/paper)
+        if matches(docHints) {
+            if looksLikeReceiptOrDocument(cgImage: cgImage) {
+                return .receipts
+            }
+            if labels.contains(where: { $0.contains("document") || $0.contains("receipt") || $0.contains("printed_page") || $0.contains("handwriting") }) {
+                return .receipts
+            }
+        }
+
+        if matches(petHints) { return .pets }
+        if matches(foodHints) { return .food }
+        if matches(sportHints) { return .sports }
+        if matches(natureHints) { return .nature }
+        if matches(peopleHints) { return .people }
+        return .other
+    }
+
+    nonisolated private static func looksLikeReceiptOrDocument(cgImage: CGImage) -> Bool {
+        let ocr = VNRecognizeTextRequest()
+        ocr.recognitionLevel = .fast
+        ocr.usesLanguageCorrection = false
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        try? handler.perform([ocr])
+
+        guard let results = ocr.results, !results.isEmpty else { return false }
+        if results.count >= 5 { return true }
+
+        let receiptKeywords = [
+            "total", "subtotal", "iva", "rfc", "factura", "recibo", "ticket",
+            "importe", "pago", "banco", "transferencia", "folio", "cuenta",
+            "mxn", "usd", "$", "cambio", "efectivo", "tarjeta", "comprobante"
+        ]
+        let combined = results
+            .compactMap { $0.topCandidates(1).first?.string.lowercased() }
+            .joined(separator: " ")
+
+        return receiptKeywords.contains { combined.contains($0) }
     }
 }

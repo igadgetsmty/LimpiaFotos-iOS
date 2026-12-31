@@ -64,6 +64,15 @@ struct OverviewView: View {
                             .font(.caption)
                         }
 
+                        if analyzer.cachedCountLoaded > 0 {
+                            Label(
+                                "Caché activo: \(analyzer.cachedCountLoaded) archivos cargados al instante",
+                                systemImage: "bolt.fill"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.teal)
+                        }
+
                         if analyzer.cloudOnlyCount > 0 {
                             Label(
                                 "\(analyzer.cloudOnlyCount) archivo(s) solo en iCloud (no se descargan al analizar; al borrarlos se eliminan también de iCloud)",
@@ -88,6 +97,19 @@ struct OverviewView: View {
 
                     // Quick Action Cards
                     VStack(spacing: 10) {
+                        let peopleCount = analyzer.itemsByCategory[.people]?.count ?? 0
+                        let receiptCount = analyzer.itemsByCategory[.receipts]?.count ?? 0
+                        categoryRow(
+                            title: "Por tipo (Caras, Recibos, Comida…)",
+                            subtitle: "\(peopleCount) personas/caras · \(receiptCount) recibos/docs · mascotas, paisajes",
+                            trailing: "Ver tipos",
+                            icon: "rectangle.3.group.fill",
+                            color: .purple
+                        ) {
+                            analyzeSection = .categories
+                            selectedTab = .analyze
+                        }
+
                         categoryRow(
                             title: "Duplicados exactos",
                             subtitle: "\(analyzer.duplicateGroups.count) grupo(s) · \(analyzer.duplicateExtraCount) copia(s) extra",
@@ -217,10 +239,19 @@ struct OverviewView: View {
             .navigationTitle("LimpiaFotos")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        Task { await analyzer.startScan() }
+                    Menu {
+                        Button {
+                            Task { await analyzer.startScan(forceFullRescan: false) }
+                        } label: {
+                            Label("Analizar solo fotos nuevas", systemImage: "arrow.clockwise")
+                        }
+                        Button(role: .destructive) {
+                            Task { await analyzer.startScan(forceFullRescan: true) }
+                        } label: {
+                            Label("Borrar caché y re-analizar todo", systemImage: "trash.slash")
+                        }
                     } label: {
-                        Label("Re-escanear", systemImage: "arrow.clockwise")
+                        Image(systemName: "arrow.clockwise.circle")
                     }
                     .disabled(analyzer.isScanning)
                 }
