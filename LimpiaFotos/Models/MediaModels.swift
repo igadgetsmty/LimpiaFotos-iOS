@@ -70,6 +70,7 @@ enum ImageCategory: String, Codable, Hashable, CaseIterable, Identifiable {
 struct PersonCluster: Identifiable {
     let id: String
     let representativeItemId: String
+    let representativeFaceBox: CGRect?
     let displayName: String
     let itemIds: [String]
     let totalBytes: Int64
@@ -158,6 +159,8 @@ struct AnalysisSettings {
     var darkThreshold: Double = 42.0
     /// Minimum video size in MB to highlight as "Video pesado"
     var heavyVideoMinMB: Double = 50.0
+    /// FaceNet 128-D L2 distance threshold (range 0.75...1.20; 0.98 = ~96% recall / 0.03% FAR)
+    var faceDistanceThreshold: Float = 0.98
 }
 
 enum SwipeFilter: String, CaseIterable, Identifiable {

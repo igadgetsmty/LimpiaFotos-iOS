@@ -10,7 +10,6 @@ import Vision
 private struct ImageAnalysisOutput {
     let quality: QualityMetrics
     let featurePrint: VNFeaturePrintObservation?
-    let faceFeaturePrint: VNFeaturePrintObservation?
     let category: ImageCategory
     let faceCount: Int
 }
@@ -20,7 +19,9 @@ final class PhotoAnalyzer: ObservableObject {
     static let shared = PhotoAnalyzer()
     static let bgProcessingTaskIdentifier = "com.limpiafotos.app.scan"
     private static let personNamesKey = "limpiafotos_person_names_v1"
+    private static let mergedPersonsKey = "limpiafotos_merged_persons_v1"
     private static let icloudWiFiKey = "limpiafotos_icloud_wifi_v1"
+    private static let backedUpKey = "limpiafotos_backed_up_drive_v1"
 
     @Published var authorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published var isScanning: Bool = false
@@ -42,6 +43,7 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var cloudOnlyItems: [MediaItem] = []
     @Published var socialAlbums: [SocialAlbumGroup] = []
     @Published var personClusters: [PersonCluster] = []
+    @Published var faceIndexedCount: Int = 0
     @Published var isClusteringFaces: Bool = false
     @Published var faceClusteringProgress: Double = 0
     @Published var isOnWiFi: Bool = false
@@ -52,6 +54,9 @@ final class PhotoAnalyzer: ObservableObject {
             UserDefaults.standard.set(allowICloudThumbnailWiFi, forKey: Self.icloudWiFiKey)
         }
     }
+
+    /// Video/photo IDs confirmed backed up to Google Drive
+    @Published var backedUpIds: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "limpiafotos_backed_up_drive_v1") ?? [])
 
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
@@ -65,10 +70,11 @@ final class PhotoAnalyzer: ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "com.limpiafotos.wifi.monitor")
     private var featurePrints: [String: VNFeaturePrintObservation] = [:]
-    private var facePrints: [String: VNFeaturePrintObservation] = [:]
+    private var faceDescriptors: [String: [CachedFaceDescriptor]] = [:]
     private var cachedSimilarGroupIds: [[String]] = []
     private var cachedPersonClusterIds: [[String]] = []
     private var customPersonNames: [String: String] = (UserDefaults.standard.dictionary(forKey: "limpiafotos_person_names_v1") as? [String: String]) ?? [:]
+    private var mergedPersonTarget: [String: String] = (UserDefaults.standard.dictionary(forKey: "limpiafotos_merged_persons_v1") as? [String: String]) ?? [:]
     private var whatsappAssetIds = Set<String>()
     private var socialAlbumAssetMap: [String: Set<String>] = [:]
     private var deletedIds = Set<String>()
@@ -84,6 +90,14 @@ final class PhotoAnalyzer: ObservableObject {
             }
         }
         pathMonitor.start(queue: pathQueue)
+    }
+
+    var backedUpVideosCount: Int {
+        heavyVideos.filter { backedUpIds.contains($0.id) }.count
+    }
+
+    var backedUpVideoBytes: Int64 {
+        heavyVideos.filter { backedUpIds.contains($0.id) }.reduce(0) { $0 + $1.sizeBytes }
     }
 
     var whatsappTotalBytes: Int64 {
@@ -222,7 +236,12 @@ final class PhotoAnalyzer: ObservableObject {
 
     func saveCacheCheckpoint() {
         guard !allItems.isEmpty else { return }
-        AnalysisCache.save(items: allItems, similarGroups: similarGroups, personClusters: personClusters)
+        AnalysisCache.save(
+            items: allItems,
+            similarGroups: similarGroups,
+            personClusters: personClusters,
+            faceDescriptors: faceDescriptors
+        )
     }
 
     func renamePersonCluster(representativeId: String, newName: String) {
@@ -236,44 +255,128 @@ final class PhotoAnalyzer: ObservableObject {
         recomputeGroups()
     }
 
-    /// Runs on-device face embedding extraction ONLY for photos in `.people` that do not yet have a face embedding.
-    func clusterFacesOnDemand() async {
+    func mergePersonClusters(sourceRepId: String, into targetRepId: String) {
+        guard sourceRepId != targetRepId else { return }
+        let rootTarget = resolveMergeTarget(targetRepId)
+        guard sourceRepId != rootTarget else { return }
+        mergedPersonTarget[sourceRepId] = rootTarget
+        // Flatten any existing chains pointing to sourceRepId
+        for (k, v) in mergedPersonTarget where v == sourceRepId {
+            mergedPersonTarget[k] = rootTarget
+        }
+        UserDefaults.standard.set(mergedPersonTarget, forKey: Self.mergedPersonsKey)
+        recomputeGroups()
+        saveCacheCheckpoint()
+    }
+
+    func resetPersonMerges() {
+        mergedPersonTarget.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.mergedPersonsKey)
+        recomputeGroups()
+        saveCacheCheckpoint()
+    }
+
+    private func resolveMergeTarget(_ repId: String) -> String {
+        var cur = repId
+        var hops = 0
+        while let next = mergedPersonTarget[cur], next != cur, hops < 16 {
+            cur = next
+            hops += 1
+        }
+        return cur
+    }
+
+    func markAsBackedUp(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        backedUpIds.formUnion(ids)
+        UserDefaults.standard.set(Array(backedUpIds), forKey: Self.backedUpKey)
+    }
+
+    func unmarkBackedUp(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        backedUpIds.subtract(ids)
+        UserDefaults.standard.set(Array(backedUpIds), forKey: Self.backedUpKey)
+    }
+
+    /// Runs on-device FaceNet (InceptionResNetV1 Core ML) with eye-levelled Vision alignment
+    /// on 640×640 images ONLY for `.people` photos not yet indexed in `faceDescriptors`.
+    func clusterFacesOnDemand(forceReindex: Bool = false) async {
         guard !isClusteringFaces else { return }
+        if forceReindex {
+            faceDescriptors.removeAll()
+            cachedPersonClusterIds.removeAll()
+            faceIndexedCount = 0
+        }
+
         let peopleItems = itemsByCategory[.people] ?? []
-        let pending = peopleItems.filter { facePrints[$0.id] == nil }
+        let pending = peopleItems.filter { faceDescriptors[$0.id] == nil }
         guard !pending.isEmpty else {
+            faceIndexedCount = faceDescriptors.count
             recomputeGroups()
             return
         }
 
         isClusteringFaces = true
+        scanCancelled = false
         faceClusteringProgress = 0.01
+        UIApplication.shared.isIdleTimerDisabled = true
         defer {
+            UIApplication.shared.isIdleTimerDisabled = false
             isClusteringFaces = false
             faceClusteringProgress = 1.0
         }
 
         let allowNet = allowICloudThumbnailWiFi && isOnWiFi
-        var localFacePrints = facePrints
+        var localDescriptors = faceDescriptors
         let total = pending.count
-        for (idx, item) in pending.enumerated() {
-            if deletedIds.contains(item.id) { continue }
-            if let cgImage = await Self.requestAnalysisCGImage(for: item.asset, allowNetwork: allowNet) {
-                let fp = await Task.detached(priority: .userInitiated) { () -> VNFeaturePrintObservation? in
-                    autoreleasepool {
-                        Self.extractPrimaryFaceFeaturePrint(from: cgImage)
+        let chunkSize = 3
+        var offset = 0
+
+        while offset < total {
+            if scanCancelled { break }
+            let end = min(offset + chunkSize, total)
+            let chunk = Array(pending[offset..<end]).filter { !deletedIds.contains($0.id) }
+
+            let chunkResults: [(String, [CachedFaceDescriptor])] = await withTaskGroup(of: (String, [CachedFaceDescriptor]).self) { group in
+                for item in chunk {
+                    let asset = item.asset
+                    let itemId = item.id
+                    let netOK = allowNet && item.isCloudOnly
+                    group.addTask(priority: .userInitiated) {
+                        guard let cgImage = await Self.requestFaceAnalysisCGImage(for: asset, allowNetwork: netOK) else {
+                            return (itemId, [])
+                        }
+                        let faces = autoreleasepool {
+                            FaceRecognitionService.shared.extractFaces(from: cgImage, maxFaces: 5)
+                        }
+                        return (itemId, faces)
                     }
-                }.value
-                if let fp {
-                    localFacePrints[item.id] = fp
                 }
+                var out: [(String, [CachedFaceDescriptor])] = []
+                out.reserveCapacity(chunk.count)
+                for await pair in group {
+                    out.append(pair)
+                }
+                return out
             }
-            if idx % 6 == 0 || idx == total - 1 {
-                faceClusteringProgress = Double(idx + 1) / Double(total)
+
+            for (itemId, faces) in chunkResults {
+                localDescriptors[itemId] = faces
+            }
+
+            offset = end
+            faceClusteringProgress = Double(offset) / Double(total)
+            faceIndexedCount = localDescriptors.count
+
+            if offset % 45 == 0 && offset < total {
+                faceDescriptors = localDescriptors.filter { !deletedIds.contains($0.key) }
+                recomputeGroups()
+                saveCacheCheckpoint()
             }
         }
 
-        facePrints = localFacePrints
+        faceDescriptors = localDescriptors.filter { !deletedIds.contains($0.key) }
+        faceIndexedCount = faceDescriptors.count
         recomputeGroups()
         saveCacheCheckpoint()
     }
@@ -356,7 +459,6 @@ final class PhotoAnalyzer: ObservableObject {
         }
 
         var prints = featurePrints
-        var localFacePrints = facePrints
         let total = pendingIndices.count
         let chunkSize = 4
         var processed = 0
@@ -415,9 +517,6 @@ final class PhotoAnalyzer: ObservableObject {
                     if let fp = analysis.featurePrint {
                         prints[item.id] = fp
                     }
-                    if let ffp = analysis.faceFeaturePrint {
-                        localFacePrints[item.id] = ffp
-                    }
                     succeeded += 1
                 }
             }
@@ -428,7 +527,6 @@ final class PhotoAnalyzer: ObservableObject {
 
             if processed % 120 == 0 && processed < total {
                 featurePrints = prints.filter { !deletedIds.contains($0.key) }
-                facePrints = localFacePrints.filter { !deletedIds.contains($0.key) }
                 publishWorkingItems(workingItems, settings: currentSettings)
                 saveCacheCheckpoint()
             }
@@ -437,7 +535,6 @@ final class PhotoAnalyzer: ObservableObject {
         }
 
         featurePrints = prints.filter { !deletedIds.contains($0.key) }
-        facePrints = localFacePrints.filter { !deletedIds.contains($0.key) }
         publishWorkingItems(workingItems, settings: currentSettings)
         saveCacheCheckpoint()
 
@@ -545,7 +642,8 @@ final class PhotoAnalyzer: ObservableObject {
         if forceFullRescan {
             AnalysisCache.clear()
             featurePrints.removeAll()
-            facePrints.removeAll()
+            faceDescriptors.removeAll()
+            faceIndexedCount = 0
             cachedSimilarGroupIds.removeAll()
             cachedPersonClusterIds.removeAll()
             cachedCountLoaded = 0
@@ -571,6 +669,10 @@ final class PhotoAnalyzer: ObservableObject {
         }
         if let savedPeople = cachePayload?.personClusterIds {
             cachedPersonClusterIds = savedPeople
+        }
+        if let savedFaces = cachePayload?.faceDescriptors {
+            faceDescriptors = savedFaces
+            faceIndexedCount = savedFaces.count
         }
 
         // Phase 1A: Instant PHAsset fetch + WhatsApp & social app album IDs (~0.2s even for 50,000 items)
@@ -802,7 +904,6 @@ final class PhotoAnalyzer: ObservableObject {
         if !pendingImageIndices.isEmpty {
             let totalPending = pendingImageIndices.count
             var prints = featurePrints
-            var localFacePrints = facePrints
             prints.reserveCapacity(prints.count + totalPending)
 
             statusMessage = "Clasificando y analizando fotos (0/\(totalPending))..."
@@ -835,9 +936,6 @@ final class PhotoAnalyzer: ObservableObject {
                     if let fp = analysis.featurePrint {
                         prints[item.id] = fp
                     }
-                    if let ffp = analysis.faceFeaturePrint {
-                        localFacePrints[item.id] = ffp
-                    }
                 } else {
                     // Unavailable locally (e.g. iCloud-only): mark as processed with sentinel sharpness = -1
                     // so we don't re-scan it on every app launch and don't flag it as blurry/dark.
@@ -854,14 +952,12 @@ final class PhotoAnalyzer: ObservableObject {
                 // Publish results & checkpoint cache every 250 photos so closing the app never loses progress
                 if step > 0 && step % 250 == 0 {
                     featurePrints = prints.filter { !deletedIds.contains($0.key) }
-                    facePrints = localFacePrints.filter { !deletedIds.contains($0.key) }
                     publishWorkingItems(workingItems, settings: currentSettings)
                     saveCacheCheckpoint()
                 }
             }
 
             featurePrints = prints.filter { !deletedIds.contains($0.key) }
-            facePrints = localFacePrints.filter { !deletedIds.contains($0.key) }
         }
 
         progress = 0.96
@@ -1087,74 +1183,172 @@ final class PhotoAnalyzer: ObservableObject {
         builtSocial.sort { $0.totalBytes > $1.totalBytes }
         socialAlbums = builtSocial
 
-        // 5. Face-based Person Clusters (greedy prototype clustering O(N*K), zero transitive chaining)
-        personClusters = buildPersonClusters(from: updated, indexById: indexById)
+        // 5. FaceNet 128-D Person Clusters (running centroid + second-pass merge + user merges)
+        personClusters = buildPersonClusters(from: updated, indexById: indexById, threshold: cfg.faceDistanceThreshold)
     }
 
-    private func buildPersonClusters(from updated: [MediaItem], indexById: [String: Int]) -> [PersonCluster] {
-        var clustersRaw: [[String]] = []
-        var usedIds = Set<String>()
+    private func buildPersonClusters(
+        from updated: [MediaItem],
+        indexById: [String: Int],
+        threshold: Float
+    ) -> [PersonCluster] {
+        struct FaceOccurrence {
+            let photoId: String
+            let desc: CachedFaceDescriptor
+            let rankScore: Double
+        }
 
-        // Live face embeddings first (sorted highest quality/sharpness first so cluster prototype is a crisp face)
-        let faceCandidates = updated
-            .filter { !$0.isVideo && facePrints[$0.id] != nil }
-            .sorted { ($0.qualityScore, $0.sharpness) > ($1.qualityScore, $1.sharpness) }
+        struct MutableCluster {
+            var repPhotoId: String
+            var repFaceBox: CGRect
+            var protoEmbedding: [Float]
+            var centroid: [Float]
+            var embeddings: [[Float]]
+            var photoIds: [String]
+            var photoIdSet: Set<String>
+        }
 
-        if !faceCandidates.isEmpty {
-            let faceThreshold: Float = 0.62
-            var prototypes: [(repId: String, fp: VNFeaturePrintObservation, members: [String])] = []
+        // Gather all FaceNet 128-D face occurrences from live photos
+        var occurrences: [FaceOccurrence] = []
+        for item in updated where !item.isVideo {
+            guard let faces = faceDescriptors[item.id], !faces.isEmpty else { continue }
+            for face in faces where face.embedding.count == 128 {
+                let area = face.boxW * face.boxH
+                let score = area * 100.0 + item.qualityScore * 0.25
+                occurrences.append(FaceOccurrence(photoId: item.id, desc: face, rankScore: score))
+            }
+        }
 
-            for item in faceCandidates {
-                guard let fp = facePrints[item.id] else { continue }
-                var bestProtoIdx: Int?
-                var bestDist: Float = faceThreshold
+        var builtGroups: [(repId: String, faceBox: CGRect?, memberIds: [String])] = []
 
-                for pIdx in prototypes.indices {
-                    var dist: Float = 999
-                    if (try? prototypes[pIdx].fp.computeDistance(&dist, to: fp)) != nil, dist < bestDist {
-                        bestDist = dist
-                        bestProtoIdx = pIdx
+        if !occurrences.isEmpty {
+            // Sharpest, largest faces first so initial cluster centroids are high-quality faces
+            occurrences.sort { $0.rankScore > $1.rankScore }
+
+            var clusters: [MutableCluster] = []
+            let protoLimit = threshold * 1.15
+
+            // Pass 1: Running-centroid clustering
+            for occ in occurrences {
+                var bestIdx: Int?
+                var bestDist: Float = threshold
+
+                for cIdx in clusters.indices {
+                    let dCentroid = FaceRecognitionService.l2Distance(occ.desc.embedding, clusters[cIdx].centroid)
+                    if dCentroid < bestDist {
+                        let dProto = FaceRecognitionService.l2Distance(occ.desc.embedding, clusters[cIdx].protoEmbedding)
+                        if dProto <= protoLimit {
+                            bestDist = dCentroid
+                            bestIdx = cIdx
+                        }
                     }
                 }
 
-                if let matched = bestProtoIdx {
-                    prototypes[matched].members.append(item.id)
+                if let matched = bestIdx {
+                    if clusters[matched].photoIdSet.insert(occ.photoId).inserted {
+                        clusters[matched].photoIds.append(occ.photoId)
+                    }
+                    if clusters[matched].embeddings.count < 40 {
+                        clusters[matched].embeddings.append(occ.desc.embedding)
+                        if clusters[matched].embeddings.count <= 16 || clusters[matched].embeddings.count % 4 == 0 {
+                            clusters[matched].centroid = FaceRecognitionService.normalizedMean(clusters[matched].embeddings)
+                        }
+                    }
                 } else {
-                    prototypes.append((repId: item.id, fp: fp, members: [item.id]))
+                    clusters.append(MutableCluster(
+                        repPhotoId: occ.photoId,
+                        repFaceBox: occ.desc.boxTopLeft,
+                        protoEmbedding: occ.desc.embedding,
+                        centroid: occ.desc.embedding,
+                        embeddings: [occ.desc.embedding],
+                        photoIds: [occ.photoId],
+                        photoIdSet: [occ.photoId]
+                    ))
                 }
             }
 
-            for proto in prototypes {
-                clustersRaw.append(proto.members)
-                usedIds.formUnion(proto.members)
+            // Pass 2: Merge nearby centroids (captures same person across different angles/lighting)
+            clusters.sort { $0.photoIds.count > $1.photoIds.count }
+            let mergeThreshold = threshold * 0.94
+            var merged: [MutableCluster] = []
+            for cl in clusters {
+                var bestTarget: Int?
+                var bestDist: Float = mergeThreshold
+                for mIdx in merged.indices {
+                    let d = FaceRecognitionService.l2Distance(cl.centroid, merged[mIdx].centroid)
+                    if d < bestDist {
+                        bestDist = d
+                        bestTarget = mIdx
+                    }
+                }
+                if let targetIdx = bestTarget {
+                    for pid in cl.photoIds where merged[targetIdx].photoIdSet.insert(pid).inserted {
+                        merged[targetIdx].photoIds.append(pid)
+                    }
+                    if merged[targetIdx].embeddings.count < 40 {
+                        merged[targetIdx].embeddings.append(contentsOf: cl.embeddings.prefix(10))
+                        merged[targetIdx].centroid = FaceRecognitionService.normalizedMean(merged[targetIdx].embeddings)
+                    }
+                } else {
+                    merged.append(cl)
+                }
+            }
+
+            for cl in merged {
+                builtGroups.append((repId: cl.repPhotoId, faceBox: cl.repFaceBox, memberIds: cl.photoIds))
+            }
+        } else {
+            // Fallback to legacy cached clusters until user runs FaceNet indexing
+            for rawGroup in cachedPersonClusterIds {
+                let liveIds = rawGroup.filter { indexById[$0] != nil }
+                guard let rep = liveIds.first else { continue }
+                builtGroups.append((repId: rep, faceBox: nil, memberIds: liveIds))
             }
         }
 
-        // Merge cached face clusters for items loaded from disk cache
-        for rawGroup in cachedPersonClusterIds {
-            let liveIds = rawGroup.filter { !usedIds.contains($0) && indexById[$0] != nil }
-            guard !liveIds.isEmpty else { continue }
-            clustersRaw.append(liveIds)
-            usedIds.formUnion(liveIds)
+        // Pass 3: Apply user manual merges ("Unir personas")
+        var byResolvedRoot: [String: (repId: String, faceBox: CGRect?, memberIds: [String], memberSet: Set<String>)] = [:]
+        var rootOrder: [String] = []
+
+        for group in builtGroups {
+            let root = resolveMergeTarget(group.repId)
+            if var existing = byResolvedRoot[root] {
+                for pid in group.memberIds where existing.memberSet.insert(pid).inserted {
+                    existing.memberIds.append(pid)
+                }
+                if existing.faceBox == nil { existing.faceBox = group.faceBox }
+                byResolvedRoot[root] = existing
+            } else {
+                var set = Set<String>()
+                var dedup: [String] = []
+                for pid in group.memberIds where set.insert(pid).inserted {
+                    dedup.append(pid)
+                }
+                let effectiveRep = indexById[root] != nil ? root : group.repId
+                byResolvedRoot[root] = (repId: effectiveRep, faceBox: group.faceBox, memberIds: dedup, memberSet: set)
+                rootOrder.append(root)
+            }
         }
 
-        // Sort largest person clusters first (most photos of that person at the top)
-        clustersRaw.sort { $0.count > $1.count }
+        let finalGroups = rootOrder
+            .compactMap { byResolvedRoot[$0] }
+            .sorted { $0.memberIds.count > $1.memberIds.count }
 
         var built: [PersonCluster] = []
-        for (idx, memberIds) in clustersRaw.enumerated() {
-            guard let repId = memberIds.first else { continue }
-            let totalB = memberIds.reduce(Int64(0)) { acc, id in
+        built.reserveCapacity(finalGroups.count)
+        for (idx, group) in finalGroups.enumerated() {
+            let totalB = group.memberIds.reduce(Int64(0)) { acc, id in
                 guard let pos = indexById[id] else { return acc }
                 return acc + updated[pos].sizeBytes
             }
-            let customName = customPersonNames[repId]
+            let customName = customPersonNames[group.repId]
             let label = customName ?? "Persona \(idx + 1)"
             built.append(PersonCluster(
-                id: "person_\(repId)",
-                representativeItemId: repId,
+                id: "person_\(group.repId)",
+                representativeItemId: group.repId,
+                representativeFaceBox: group.faceBox,
                 displayName: label,
-                itemIds: memberIds,
+                itemIds: group.memberIds,
                 totalBytes: totalB
             ))
         }
@@ -1228,8 +1422,9 @@ final class PhotoAnalyzer: ObservableObject {
             allItems.removeAll { deletedSet.contains($0.id) }
             for id in targetIds {
                 featurePrints.removeValue(forKey: id)
-                facePrints.removeValue(forKey: id)
+                faceDescriptors.removeValue(forKey: id)
             }
+            faceIndexedCount = faceDescriptors.count
             cachedSimilarGroupIds = cachedSimilarGroupIds.map { group in
                 group.filter { !deletedSet.contains($0) }
             }.filter { $0.count >= 2 }
@@ -1373,6 +1568,67 @@ final class PhotoAnalyzer: ObservableObject {
         }
     }
 
+    /// Requests a crisp upright 640×640 CGImage for accurate FaceNet landmark alignment & 128-D embeddings.
+    nonisolated private static func requestFaceAnalysisCGImage(for asset: PHAsset, allowNetwork: Bool = false) async -> CGImage? {
+        await withCheckedContinuation { continuation in
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.resizeMode = .fast
+            options.isNetworkAccessAllowed = allowNetwork
+            options.isSynchronous = false
+
+            let lock = NSLock()
+            var resumed = false
+
+            func finish(_ cgImage: CGImage?) {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                lock.unlock()
+                continuation.resume(returning: cgImage)
+            }
+
+            let requestID = PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 640, height: 640),
+                contentMode: .aspectFit,
+                options: options
+            ) { image, _ in
+                finish(image.flatMap { Self.uprightCGImage(from: $0) })
+            }
+
+            if allowNetwork {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8.0) {
+                    lock.lock()
+                    let alreadyResumed = resumed
+                    lock.unlock()
+                    if !alreadyResumed {
+                        if requestID != PHInvalidImageRequestID {
+                            PHImageManager.default().cancelImageRequest(requestID)
+                        }
+                        finish(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated private static func uprightCGImage(from image: UIImage) -> CGImage? {
+        if image.imageOrientation == .up {
+            return image.cgImage
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
+        let normalized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
+        }
+        return normalized.cgImage
+    }
+
     nonisolated private static func analyzeSingleImage(cgImage: CGImage, isScreenshot: Bool) -> ImageAnalysisOutput {
         let quality = ImageQualityMetrics.evaluate(cgImage: cgImage)
 
@@ -1394,18 +1650,15 @@ final class PhotoAnalyzer: ObservableObject {
             return ImageAnalysisOutput(
                 quality: quality,
                 featurePrint: fp,
-                faceFeaturePrint: nil,
                 category: .screenshots,
                 faceCount: faces
             )
         }
 
         if faces > 0 {
-            let faceFP = extractFeaturePrintForLargestFace(cgImage: cgImage, observations: faceObservations)
             return ImageAnalysisOutput(
                 quality: quality,
                 featurePrint: fp,
-                faceFeaturePrint: faceFP,
                 category: .people,
                 faceCount: faces
             )
@@ -1420,53 +1673,9 @@ final class PhotoAnalyzer: ObservableObject {
         return ImageAnalysisOutput(
             quality: quality,
             featurePrint: fp,
-            faceFeaturePrint: nil,
             category: category,
             faceCount: faces
         )
-    }
-
-    nonisolated private static func extractPrimaryFaceFeaturePrint(from cgImage: CGImage) -> VNFeaturePrintObservation? {
-        let faceRequest = VNDetectFaceRectanglesRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        try? handler.perform([faceRequest])
-        let observations = (faceRequest.results as? [VNFaceObservation]) ?? []
-        return extractFeaturePrintForLargestFace(cgImage: cgImage, observations: observations)
-    }
-
-    nonisolated private static func extractFeaturePrintForLargestFace(
-        cgImage: CGImage,
-        observations: [VNFaceObservation]
-    ) -> VNFeaturePrintObservation? {
-        guard let largest = observations.max(by: {
-            ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height)
-        }) else {
-            return nil
-        }
-        guard largest.boundingBox.width * largest.boundingBox.height >= 0.008,
-              let cropped = cropFace(from: cgImage, boundingBox: largest.boundingBox) else {
-            return nil
-        }
-        let fpReq = VNGenerateImageFeaturePrintRequest()
-        fpReq.revision = VNGenerateImageFeaturePrintRequestRevision1
-        let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
-        try? handler.perform([fpReq])
-        return fpReq.results?.first as? VNFeaturePrintObservation
-    }
-
-    nonisolated private static func cropFace(from cgImage: CGImage, boundingBox: CGRect) -> CGImage? {
-        let imgW = CGFloat(cgImage.width)
-        let imgH = CGFloat(cgImage.height)
-        let rawW = boundingBox.width * imgW
-        let rawH = boundingBox.height * imgH
-        let marginX = rawW * 0.15
-        let marginY = rawH * 0.15
-        let x = max(0, boundingBox.origin.x * imgW - marginX)
-        let y = max(0, (1.0 - boundingBox.origin.y - boundingBox.height) * imgH - marginY)
-        let w = min(imgW - x, rawW + marginX * 2)
-        let h = min(imgH - y, rawH + marginY * 2)
-        guard w >= 18, h >= 18 else { return nil }
-        return cgImage.cropping(to: CGRect(x: x, y: y, width: w, height: h).integral)
     }
 
     nonisolated private static func mapVisionLabelsToCategory(

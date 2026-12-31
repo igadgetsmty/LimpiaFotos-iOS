@@ -111,6 +111,15 @@ struct VideosView: View {
                                             .font(.subheadline.bold())
                                             .lineLimit(1)
                                         HStack(spacing: 6) {
+                                            if analyzer.backedUpIds.contains(video.id) {
+                                                Text("Drive ✓")
+                                                    .font(.caption2.bold())
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.green.opacity(0.18))
+                                                    .foregroundStyle(.green)
+                                                    .clipShape(Capsule())
+                                            }
                                             if video.isCloudOnly {
                                                 Image(systemName: "icloud")
                                                     .font(.caption2)
@@ -155,6 +164,15 @@ struct VideosView: View {
                 }
             }
             .navigationTitle("Videos pesados")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    NavigationLink {
+                        BackupToDriveView()
+                    } label: {
+                        Label("Drive", systemImage: "externaldrive.badge.icloud")
+                    }
+                }
+            }
             .sheet(item: $previewItem) { item in
                 MediaPreviewSheet(item: item, defaultReason: "Video pesado")
             }

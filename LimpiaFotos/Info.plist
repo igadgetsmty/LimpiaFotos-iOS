@@ -47,6 +47,8 @@
 		<string>snssdk1233</string>
 		<string>tiktok</string>
 		<string>tg</string>
+		<string>googledrive</string>
+		<string>googlephotos</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

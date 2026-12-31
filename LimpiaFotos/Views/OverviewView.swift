@@ -119,6 +119,47 @@ struct OverviewView: View {
                     // Quick Action Cards
                     VStack(spacing: 10) {
                         NavigationLink {
+                            BackupToDriveView()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "externaldrive.badge.icloud")
+                                    .font(.title3)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 40, height: 40)
+                                    .background(Color.blue)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Respaldar videos a Google Drive")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.primary)
+                                    Text(
+                                        analyzer.backedUpVideosCount > 0
+                                            ? "\(analyzer.backedUpVideosCount) ya en Drive (\(Formatters.bytes(analyzer.backedUpVideoBytes))) · Libera espacio seguro"
+                                            : "Guarda videos 4K en tu Google Drive de 4 TB y bórralos sin miedo"
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.leading)
+                                }
+
+                                Spacer()
+
+                                Text("\(analyzer.totalVideosCount) vid.")
+                                    .font(.caption.bold().monospacedDigit())
+                                    .foregroundStyle(.blue)
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                        .buttonStyle(.plain)
+
+                        NavigationLink {
                             ICloudMediaView()
                         } label: {
                             HStack(spacing: 12) {

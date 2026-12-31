@@ -15,9 +15,10 @@ struct CategoriesView: View {
     @State private var sortBySize: Bool = false
     @State private var previewItem: MediaItem?
 
-    // Rename person alert state
+    // Rename & merge person state
     @State private var renamingCluster: PersonCluster?
     @State private var renameText: String = ""
+    @State private var mergingCluster: PersonCluster?
 
     private let summaryColumns = [
         GridItem(.flexible(), spacing: 12),
@@ -49,6 +50,9 @@ struct CategoriesView: View {
         .background(Color(.systemGroupedBackground))
         .sheet(item: $previewItem) { item in
             MediaPreviewSheet(item: item, defaultReason: item.category.title)
+        }
+        .sheet(item: $mergingCluster) { source in
+            mergePersonSheet(for: source)
         }
         .alert(
             "Renombrar persona",
@@ -243,36 +247,101 @@ struct CategoriesView: View {
     private func peopleByFaceView(totalPeoplePhotos: Int) -> some View {
         ScrollView {
             VStack(spacing: 14) {
-                // Header / On-demand face grouping card
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
+                // Header / On-demand FaceNet CoreML grouping card
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(analyzer.personClusters.count) grupo(s) de caras")
+                            Text("\(analyzer.personClusters.count) persona(s) · FaceNet Core ML")
                                 .font(.subheadline.bold())
-                            Text("Agrupación 100% local con Apple Vision · Toca una persona para ver sus fotos.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            Text(
+                                analyzer.faceIndexedCount > 0
+                                    ? "\(analyzer.faceIndexedCount) de \(totalPeoplePhotos) fotos indexadas con red neuronal local"
+                                    : "Toca \"Agrupar caras\" para reconocer rostros con FaceNet (99% precisión)"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button {
-                            Task { await analyzer.clusterFacesOnDemand() }
-                        } label: {
-                            Label(analyzer.personClusters.isEmpty ? "Agrupar caras" : "Actualizar", systemImage: "faceid")
+
+                        if analyzer.isClusteringFaces {
+                            Button("Detener") {
+                                analyzer.stopScan()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        } else {
+                            Menu {
+                                Button {
+                                    Task { await analyzer.clusterFacesOnDemand(forceReindex: false) }
+                                } label: {
+                                    Label(
+                                        analyzer.faceIndexedCount == 0 ? "Agrupar con FaceNet" : "Indexar fotos nuevas",
+                                        systemImage: "faceid"
+                                    )
+                                }
+                                Button {
+                                    Task { await analyzer.clusterFacesOnDemand(forceReindex: true) }
+                                } label: {
+                                    Label("Re-analizar todas las caras (FaceNet)", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                                Button(role: .destructive) {
+                                    analyzer.resetPersonMerges()
+                                } label: {
+                                    Label("Deshacer uniones manuales", systemImage: "arrow.uturn.backward")
+                                }
+                            } label: {
+                                Label(
+                                    analyzer.faceIndexedCount == 0 ? "Agrupar caras" : "FaceNet",
+                                    systemImage: "faceid"
+                                )
                                 .font(.caption.bold())
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.teal)
+                            .controlSize(.small)
+                            .disabled(totalPeoplePhotos == 0)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.teal)
-                        .controlSize(.small)
-                        .disabled(analyzer.isClusteringFaces || totalPeoplePhotos == 0)
                     }
 
                     if analyzer.isClusteringFaces {
                         VStack(alignment: .leading, spacing: 4) {
                             ProgressView(value: analyzer.faceClusteringProgress)
                                 .tint(.teal)
-                            Text("Agrupando rostros (\(Int(analyzer.faceClusteringProgress * 100))%)...")
+                            Text("Analizando rostros con FaceNet (\(Int(analyzer.faceClusteringProgress * 100))%)...")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if analyzer.faceIndexedCount > 0 {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Sensibilidad de agrupación")
+                                    .font(.caption2.bold())
+                                Spacer()
+                                Text(String(format: "%.2f", analyzer.settings.faceDistanceThreshold))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(
+                                value: $analyzer.settings.faceDistanceThreshold,
+                                in: 0.78...1.20,
+                                step: 0.02
+                            ) {
+                                Text("Sensibilidad de caras")
+                            } onEditingChanged: { editing in
+                                if !editing { analyzer.recomputeGroups() }
+                            }
+                            .tint(.teal)
+                            HStack {
+                                Text("Más estricto")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("Agrupar más")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -281,16 +350,26 @@ struct CategoriesView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 14))
 
                 if analyzer.personClusters.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "person.crop.circle.badge.questionmark")
-                            .font(.system(size: 42))
+                    VStack(spacing: 12) {
+                        Image(systemName: "faceid")
+                            .font(.system(size: 44))
                             .foregroundStyle(.teal)
-                        Text(totalPeoplePhotos == 0 ? "Aún sin fotos de personas" : "Toca \"Agrupar caras\" arriba")
+                        Text(totalPeoplePhotos == 0 ? "Aún sin fotos de personas" : "Agrupa tus fotos por persona")
                             .font(.headline)
-                        Text("Agrupamos las caras similares en tu propio iPhone para que revises o limpies las fotos de cada persona por separado.")
+                        Text("Usa FaceNet (red neuronal en Core ML 100% local) para reconocer a la misma persona incluso con distinta ropa, luz o ángulos, y fotos grupales.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
+                        if totalPeoplePhotos > 0 && !analyzer.isClusteringFaces {
+                            Button {
+                                Task { await analyzer.clusterFacesOnDemand(forceReindex: false) }
+                            } label: {
+                                Label("Agrupar caras con FaceNet", systemImage: "faceid")
+                                    .font(.subheadline.bold())
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.teal)
+                        }
                     }
                     .padding(28)
                 } else {
@@ -301,14 +380,12 @@ struct CategoriesView: View {
                             } label: {
                                 VStack(spacing: 6) {
                                     if let rep = analyzer.itemsById[cluster.representativeItemId] {
-                                        Color(.secondarySystemFill)
-                                            .frame(width: 86, height: 86)
-                                            .overlay {
-                                                AssetThumbnailView(asset: rep.asset, targetSize: CGSize(width: 220, height: 220))
-                                            }
-                                            .clipped()
-                                            .clipShape(Circle())
-                                            .overlay(Circle().stroke(Color.teal.opacity(0.45), lineWidth: 2))
+                                        FaceAvatarView(
+                                            asset: rep.asset,
+                                            faceBoxTopLeft: cluster.representativeFaceBox,
+                                            size: 86
+                                        )
+                                        .overlay(Circle().stroke(Color.teal.opacity(0.45), lineWidth: 2))
                                     } else {
                                         Circle()
                                             .fill(Color(.secondarySystemFill))
@@ -355,11 +432,22 @@ struct CategoriesView: View {
 
                 Spacer()
 
+                if analyzer.personClusters.count > 1 {
+                    Button {
+                        mergingCluster = cluster
+                    } label: {
+                        Label("Unir", systemImage: "person.2.fill")
+                            .font(.caption.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
                 Button {
                     renameText = cluster.displayName
                     renamingCluster = cluster
                 } label: {
-                    Label("Renombrar", systemImage: "pencil")
+                    Image(systemName: "pencil")
                         .font(.caption.bold())
                 }
                 .buttonStyle(.bordered)
@@ -381,7 +469,14 @@ struct CategoriesView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack {
+                    HStack(spacing: 12) {
+                        if let rep = analyzer.itemsById[cluster.representativeItemId] {
+                            FaceAvatarView(
+                                asset: rep.asset,
+                                faceBoxTopLeft: cluster.representativeFaceBox,
+                                size: 54
+                            )
+                        }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(cluster.displayName)
                                 .font(.headline)
@@ -413,6 +508,61 @@ struct CategoriesView: View {
                     }
                 }
                 .padding()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func mergePersonSheet(for source: PersonCluster) -> some View {
+        let candidates = analyzer.personClusters.filter { $0.id != source.id }
+        NavigationStack {
+            List {
+                Section {
+                    Text("Elige con qué persona quieres unir a \"\(source.displayName)\" (\(source.itemIds.count) fotos). Quedarán agrupadas permanentemente.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Seleccionar persona destino") {
+                    ForEach(candidates) { target in
+                        Button {
+                            analyzer.mergePersonClusters(
+                                sourceRepId: source.representativeItemId,
+                                into: target.representativeItemId
+                            )
+                            selectedPersonId = target.id
+                            mergingCluster = nil
+                        } label: {
+                            HStack(spacing: 12) {
+                                if let rep = analyzer.itemsById[target.representativeItemId] {
+                                    FaceAvatarView(
+                                        asset: rep.asset,
+                                        faceBoxTopLeft: target.representativeFaceBox,
+                                        size: 46
+                                    )
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(target.displayName)
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.primary)
+                                    Text("\(target.itemIds.count) fotos")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "plus.circle.fill")
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Unir personas")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Cancelar") { mergingCluster = nil }
+                }
             }
         }
     }
