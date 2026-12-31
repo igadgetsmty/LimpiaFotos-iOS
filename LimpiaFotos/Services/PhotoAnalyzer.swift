@@ -55,6 +55,7 @@ final class PhotoAnalyzer: ObservableObject {
 
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
+    @Published var trashOrder: [String] = []
     @Published var trashReasons: [String: String] = [:]
     @Published var settings = AnalysisSettings()
     @Published var hasCompletedScan: Bool = false
@@ -672,6 +673,7 @@ final class PhotoAnalyzer: ObservableObject {
         if reusedCount > 0 {
             let existingIds = Set(fetchedAssets.map(\.localIdentifier))
             trashQueue = trashQueue.intersection(existingIds)
+            trashOrder.removeAll { !trashQueue.contains($0) }
             publishWorkingItems(workingItems, settings: currentSettings)
             hasCompletedScan = true
         }
@@ -742,6 +744,7 @@ final class PhotoAnalyzer: ObservableObject {
 
         let existingIds = Set(workingItems.map(\.id))
         trashQueue = trashQueue.intersection(existingIds)
+        trashOrder.removeAll { !trashQueue.contains($0) }
         publishWorkingItems(workingItems, settings: currentSettings)
         hasCompletedScan = true
 
@@ -1175,29 +1178,37 @@ final class PhotoAnalyzer: ObservableObject {
     func toggleTrash(_ id: String, reason: String) {
         if trashQueue.contains(id) {
             trashQueue.remove(id)
+            trashOrder.removeAll { $0 == id }
             trashReasons.removeValue(forKey: id)
         } else {
             trashQueue.insert(id)
+            trashOrder.removeAll { $0 == id }
+            trashOrder.insert(id, at: 0)
             trashReasons[id] = reason
         }
     }
 
     func stageForTrash(_ ids: [String], reason: String) {
-        for id in ids {
+        for id in ids.reversed() {
             trashQueue.insert(id)
+            trashOrder.removeAll { $0 == id }
+            trashOrder.insert(id, at: 0)
             trashReasons[id] = reason
         }
     }
 
     func restoreFromTrash(_ ids: [String]) {
+        let removeSet = Set(ids)
         for id in ids {
             trashQueue.remove(id)
             trashReasons.removeValue(forKey: id)
         }
+        trashOrder.removeAll { removeSet.contains($0) }
     }
 
     func clearTrashQueue() {
         trashQueue.removeAll()
+        trashOrder.removeAll()
         trashReasons.removeAll()
     }
 

@@ -5,11 +5,23 @@ struct TrashQueueView: View {
     @State private var isDeleting = false
     @State private var showSuccessBanner = false
     @State private var lastDeletedCount = 0
+    @State private var previewItem: MediaItem?
 
     private var queuedItems: [MediaItem] {
-        analyzer.trashQueue
-            .compactMap { analyzer.itemsById[$0] }
-            .sorted { $0.sizeBytes > $1.sizeBytes }
+        var seen = Set<String>()
+        var ordered: [MediaItem] = []
+        ordered.reserveCapacity(analyzer.trashQueue.count)
+        for id in analyzer.trashOrder where analyzer.trashQueue.contains(id) {
+            if let item = analyzer.itemsById[id], seen.insert(id).inserted {
+                ordered.append(item)
+            }
+        }
+        for id in analyzer.trashQueue where !seen.contains(id) {
+            if let item = analyzer.itemsById[id] {
+                ordered.append(item)
+            }
+        }
+        return ordered
     }
 
     var body: some View {
@@ -45,7 +57,7 @@ struct TrashQueueView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("\(queuedItems.count) archivo(s) marcados")
                                             .font(.headline)
-                                        Text("iOS pedirá tu confirmación antes de moverlos a Eliminados.")
+                                        Text("Más recientes arriba · Toca un elemento para verlo")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -56,11 +68,15 @@ struct TrashQueueView: View {
                                 }
                             }
 
-                            Section("Elementos en cola") {
+                            Section("Elementos en cola (más recientes arriba)") {
                                 ForEach(queuedItems) { item in
                                     HStack(spacing: 12) {
-                                        AssetThumbnailView(asset: item.asset, targetSize: CGSize(width: 120, height: 120))
+                                        Color(.secondarySystemFill)
                                             .frame(width: 52, height: 52)
+                                            .overlay {
+                                                AssetThumbnailView(asset: item.asset, targetSize: CGSize(width: 120, height: 120))
+                                                    .id(item.id)
+                                            }
                                             .clipped()
                                             .clipShape(RoundedRectangle(cornerRadius: 8))
 
@@ -82,7 +98,12 @@ struct TrashQueueView: View {
                                                 analyzer.restoreFromTrash([item.id])
                                             }
                                             .font(.caption.bold())
+                                            .buttonStyle(.borderless)
                                         }
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        previewItem = item
                                     }
                                 }
                             }
@@ -133,6 +154,9 @@ struct TrashQueueView: View {
                         }
                     }
                 }
+            }
+            .sheet(item: $previewItem) { item in
+                MediaPreviewSheet(item: item, defaultReason: analyzer.trashReasons[item.id] ?? "Papelera")
             }
         }
     }

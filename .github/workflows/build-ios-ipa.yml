@@ -71,7 +71,7 @@ jobs:
                   {
                     "version": "1.7.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Nueva sección Solo en iCloud con peso exacto de fotos y videos sin descargarlos, desglose En iPhone vs En iCloud, filtro iCloud en Videos y Swipe, análisis opcional de miniaturas (~20 KB) por Wi-Fi, y corrección de sincronización de imágenes en Modo Swipe.",
+                    "localizedDescription": "Nueva sección Solo en iCloud con peso exacto de fotos y videos sin descargarlos, desglose En iPhone vs En iCloud, análisis opcional de miniaturas (~20 KB) por Wi-Fi, corrección de sincronización en Modo Swipe, y Papelera ordenada con los más recientes arriba.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
