@@ -32,6 +32,7 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var darkItems: [MediaItem] = []
     @Published var screenshotItems: [MediaItem] = []
     @Published var itemsByCategory: [ImageCategory: [MediaItem]] = [:]
+    @Published var whatsappItems: [MediaItem] = []
 
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
@@ -43,10 +44,27 @@ final class PhotoAnalyzer: ObservableObject {
 
     private var featurePrints: [String: VNFeaturePrintObservation] = [:]
     private var cachedSimilarGroupIds: [[String]] = []
+    private var whatsappAssetIds = Set<String>()
     private var deletedIds = Set<String>()
     private var scanCancelled: Bool = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var wasInterruptedBySystem: Bool = false
+
+    var whatsappTotalBytes: Int64 {
+        whatsappItems.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    var whatsappVideoBytes: Int64 {
+        whatsappItems.filter { $0.isVideo }.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    var whatsappVideosCount: Int {
+        whatsappItems.filter { $0.isVideo }.count
+    }
+
+    var whatsappPhotosCount: Int {
+        whatsappItems.filter { !$0.isVideo }.count
+    }
 
     var hasPendingUnanalyzedPhotos: Bool {
         allItems.contains { !$0.isVideo && !$0.hasQualityAnalyzed }
@@ -251,9 +269,9 @@ final class PhotoAnalyzer: ObservableObject {
             cachedSimilarGroupIds = savedGroups
         }
 
-        // Phase 1A: Instant PHAsset fetch (~0.2s even for 50,000 items)
+        // Phase 1A: Instant PHAsset fetch + WhatsApp album IDs (~0.2s even for 50,000 items)
         statusMessage = "Leyendo catálogo de Fotos..."
-        let fetchedAssets: [PHAsset] = await Task.detached(priority: .userInitiated) {
+        let (fetchedAssets, fetchedWhatsAppIds): ([PHAsset], Set<String>) = await Task.detached(priority: .userInitiated) {
             let fetchOptions = PHFetchOptions()
             fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             let result = PHAsset.fetchAssets(with: fetchOptions)
@@ -264,8 +282,23 @@ final class PhotoAnalyzer: ObservableObject {
                     list.append(asset)
                 }
             }
-            return list
+
+            // Detect assets inside "WhatsApp" / "WhatsApp Business" albums in Photos
+            var waIds = Set<String>()
+            let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+            albums.enumerateObjects { collection, _, _ in
+                let title = (collection.localizedTitle ?? "").lowercased()
+                if title.contains("whatsapp") {
+                    let assetsInAlbum = PHAsset.fetchAssets(in: collection, options: nil)
+                    assetsInAlbum.enumerateObjects { asset, _, _ in
+                        waIds.insert(asset.localIdentifier)
+                    }
+                }
+            }
+            return (list, waIds)
         }.value
+
+        whatsappAssetIds = fetchedWhatsAppIds
 
         let totalAssets = fetchedAssets.count
         if totalAssets == 0 {
@@ -521,10 +554,11 @@ final class PhotoAnalyzer: ObservableObject {
         let cfg = customSettings ?? settings
         var updated = allItems.filter { !deletedIds.contains($0.id) }
 
-        // 1. Flag blurry, dark, screenshots, heavy videos
+        // 1. Flag blurry, dark, screenshots, heavy videos, and WhatsApp album membership
         let minHeavyBytes = Int64(cfg.heavyVideoMinMB * 1_048_576.0)
         for i in updated.indices {
             updated[i].flags = []
+            updated[i].isFromWhatsApp = whatsappAssetIds.contains(updated[i].id)
             if updated[i].isVideo {
                 if updated[i].sizeBytes >= minHeavyBytes {
                     updated[i].flags.insert(.heavyVideo)
@@ -694,6 +728,7 @@ final class PhotoAnalyzer: ObservableObject {
         darkItems = updated.filter { $0.isDark }
         screenshotItems = updated.filter { $0.isScreenshot }
         itemsByCategory = catMap
+        whatsappItems = updated.filter { $0.isFromWhatsApp }
     }
 
     // MARK: - Safe Trash Queue & Native PhotoKit Deletion

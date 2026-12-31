@@ -97,6 +97,43 @@ struct OverviewView: View {
 
                     // Quick Action Cards
                     VStack(spacing: 10) {
+                        NavigationLink {
+                            WhatsAppMediaView()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "message.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 40, height: 40)
+                                    .background(Color.green)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("WhatsApp (Fotos y Videos)")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.primary)
+                                    Text("\(analyzer.whatsappPhotosCount) fotos · \(analyzer.whatsappVideosCount) videos guardados en Fototeca")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.leading)
+                                }
+
+                                Spacer()
+
+                                Text(Formatters.bytes(analyzer.whatsappTotalBytes))
+                                    .font(.caption.bold().monospacedDigit())
+                                    .foregroundStyle(.secondary)
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                        .buttonStyle(.plain)
+
                         let peopleCount = analyzer.itemsByCategory[.people]?.count ?? 0
                         let receiptCount = analyzer.itemsByCategory[.receipts]?.count ?? 0
                         categoryRow(

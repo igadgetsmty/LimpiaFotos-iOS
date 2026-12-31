@@ -69,9 +69,9 @@ jobs:
                 "category": "utilities",
                 "versions": [
                   {
-                    "version": "1.4.0",
+                    "version": "1.5.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Selección mucho más rápida: toca cualquier parte de una foto o video para marcar/desmarcar para papelera, y mantén presionado (o toca el botón expandir/play) para abrirlo en pantalla completa.",
+                    "localizedDescription": "Nuevo módulo de WhatsApp: detecta fotos y videos guardados de WhatsApp en tu fototeca, los ordena por más pesados/videos/fotos para borrarlos con 1 toque (también en Modo Swipe) e incluye acceso directo para limpiar chats internos.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

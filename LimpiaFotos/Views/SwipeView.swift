@@ -258,6 +258,8 @@ struct SwipeView: View {
         case .suggested:
             let flagged = items.filter { !$0.flags.isEmpty }
             filtered = flagged.isEmpty ? items : flagged
+        case .whatsapp:
+            filtered = items.filter { $0.isFromWhatsApp }.sorted { $0.sizeBytes > $1.sizeBytes }
         case .all:
             filtered = items
         case .receipts:

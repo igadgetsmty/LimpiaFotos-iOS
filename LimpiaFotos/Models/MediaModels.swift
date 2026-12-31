@@ -86,6 +86,7 @@ struct MediaItem: Identifiable, Hashable {
     var sha256: String?
     var category: ImageCategory = .other
     var faceCount: Int = 0
+    var isFromWhatsApp: Bool = false
     var flags: Set<MediaFlag> = []
 
     var resolutionLabel: String {
@@ -138,6 +139,7 @@ struct AnalysisSettings {
 
 enum SwipeFilter: String, CaseIterable, Identifiable {
     case suggested = "Sugeridas"
+    case whatsapp = "WhatsApp"
     case all = "Todo"
     case receipts = "Recibos/Docs"
     case blurryDark = "Borrosas/Oscuras"
