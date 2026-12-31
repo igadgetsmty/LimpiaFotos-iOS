@@ -2,6 +2,7 @@ import BackgroundTasks
 import CryptoKit
 import Foundation
 import Photos
+import SwiftUI
 import UIKit
 import Vision
 
@@ -33,6 +34,7 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var screenshotItems: [MediaItem] = []
     @Published var itemsByCategory: [ImageCategory: [MediaItem]] = [:]
     @Published var whatsappItems: [MediaItem] = []
+    @Published var socialAlbums: [SocialAlbumGroup] = []
 
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
@@ -45,6 +47,7 @@ final class PhotoAnalyzer: ObservableObject {
     private var featurePrints: [String: VNFeaturePrintObservation] = [:]
     private var cachedSimilarGroupIds: [[String]] = []
     private var whatsappAssetIds = Set<String>()
+    private var socialAlbumAssetMap: [String: Set<String>] = [:]
     private var deletedIds = Set<String>()
     private var scanCancelled: Bool = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -269,9 +272,9 @@ final class PhotoAnalyzer: ObservableObject {
             cachedSimilarGroupIds = savedGroups
         }
 
-        // Phase 1A: Instant PHAsset fetch + WhatsApp album IDs (~0.2s even for 50,000 items)
+        // Phase 1A: Instant PHAsset fetch + WhatsApp & social app album IDs (~0.2s even for 50,000 items)
         statusMessage = "Leyendo catálogo de Fotos..."
-        let (fetchedAssets, fetchedWhatsAppIds): ([PHAsset], Set<String>) = await Task.detached(priority: .userInitiated) {
+        let (fetchedAssets, fetchedWhatsAppIds, fetchedSocialMap): ([PHAsset], Set<String>, [String: Set<String>]) = await Task.detached(priority: .userInitiated) {
             let fetchOptions = PHFetchOptions()
             fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             let result = PHAsset.fetchAssets(with: fetchOptions)
@@ -283,22 +286,36 @@ final class PhotoAnalyzer: ObservableObject {
                 }
             }
 
-            // Detect assets inside "WhatsApp" / "WhatsApp Business" albums in Photos
+            // Detect assets inside social / messaging / editor albums in Photos
+            let knownSocialKeywords = [
+                "whatsapp", "instagram", "tiktok", "facebook", "telegram",
+                "snapchat", "capcut", "messenger", "pinterest", "twitter", "reddit"
+            ]
             var waIds = Set<String>()
+            var albumMap: [String: Set<String>] = [:]
             let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
             albums.enumerateObjects { collection, _, _ in
-                let title = (collection.localizedTitle ?? "").lowercased()
-                if title.contains("whatsapp") {
-                    let assetsInAlbum = PHAsset.fetchAssets(in: collection, options: nil)
-                    assetsInAlbum.enumerateObjects { asset, _, _ in
+                guard let rawTitle = collection.localizedTitle, !rawTitle.isEmpty else { return }
+                let lower = rawTitle.lowercased()
+                let isSocial = knownSocialKeywords.contains { lower.contains($0) }
+                guard isSocial else { return }
+
+                let assetsInAlbum = PHAsset.fetchAssets(in: collection, options: nil)
+                guard assetsInAlbum.count > 0 else { return }
+                var ids = albumMap[rawTitle] ?? Set<String>()
+                assetsInAlbum.enumerateObjects { asset, _, _ in
+                    ids.insert(asset.localIdentifier)
+                    if lower.contains("whatsapp") {
                         waIds.insert(asset.localIdentifier)
                     }
                 }
+                albumMap[rawTitle] = ids
             }
-            return (list, waIds)
+            return (list, waIds, albumMap)
         }.value
 
         whatsappAssetIds = fetchedWhatsAppIds
+        socialAlbumAssetMap = fetchedSocialMap
 
         let totalAssets = fetchedAssets.count
         if totalAssets == 0 {
@@ -729,6 +746,42 @@ final class PhotoAnalyzer: ObservableObject {
         screenshotItems = updated.filter { $0.isScreenshot }
         itemsByCategory = catMap
         whatsappItems = updated.filter { $0.isFromWhatsApp }
+
+        let byId = itemsById
+        var builtSocial: [SocialAlbumGroup] = []
+        for (title, rawIds) in socialAlbumAssetMap {
+            let live = updated.filter { rawIds.contains($0.id) }
+            guard !live.isEmpty else { continue }
+            let totalB = live.reduce(Int64(0)) { $0 + $1.sizeBytes }
+            let vids = live.filter { $0.isVideo }.count
+            let photos = live.count - vids
+            let meta = Self.socialAlbumAppearance(for: title)
+            builtSocial.append(SocialAlbumGroup(
+                id: title,
+                title: title,
+                itemIds: live.map(\.id),
+                totalBytes: totalB,
+                photosCount: photos,
+                videosCount: vids,
+                systemImage: meta.0,
+                tintColor: meta.1
+            ))
+        }
+        _ = byId
+        builtSocial.sort { $0.totalBytes > $1.totalBytes }
+        socialAlbums = builtSocial
+    }
+
+    private static func socialAlbumAppearance(for title: String) -> (String, Color) {
+        let l = title.lowercased()
+        if l.contains("whatsapp") { return ("message.fill", .green) }
+        if l.contains("instagram") { return ("camera.fill", .pink) }
+        if l.contains("tiktok") { return ("music.note", Color(red: 0.12, green: 0.12, blue: 0.15)) }
+        if l.contains("facebook") || l.contains("messenger") { return ("person.2.fill", .blue) }
+        if l.contains("telegram") { return ("paperplane.fill", .cyan) }
+        if l.contains("snapchat") { return ("bolt.fill", .yellow) }
+        if l.contains("capcut") { return ("scissors", .indigo) }
+        return ("folder.fill", .teal)
     }
 
     // MARK: - Safe Trash Queue & Native PhotoKit Deletion

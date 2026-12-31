@@ -64,6 +64,16 @@ struct OverviewView: View {
                             .font(.caption)
                         }
 
+                        let devStorage = DeviceStorageService.currentMetrics()
+                        if devStorage.totalBytes > 0 {
+                            Label(
+                                "Espacio libre en iPhone: \(Formatters.bytes(devStorage.availableBytes)) de \(Formatters.bytes(devStorage.totalBytes))",
+                                systemImage: "iphone.gen3"
+                            )
+                            .font(.caption.bold().monospacedDigit())
+                            .foregroundStyle(devStorage.usedFraction > 0.90 ? .red : .primary)
+                        }
+
                         if analyzer.cachedCountLoaded > 0 {
                             Label(
                                 "Caché activo: \(analyzer.cachedCountLoaded) archivos cargados al instante",
@@ -97,6 +107,43 @@ struct OverviewView: View {
 
                     // Quick Action Cards
                     VStack(spacing: 10) {
+                        NavigationLink {
+                            StorageCleanerView()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "externaldrive.badge.minus")
+                                    .font(.title3)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 40, height: 40)
+                                    .background(Color.indigo)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Caché de apps, Redes y Descargas")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.primary)
+                                    Text("Temporales, Descargas, TikTok, Instagram, Facebook y almacenamiento")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.leading)
+                                }
+
+                                Spacer()
+
+                                Text("\(analyzer.socialAlbums.count) áb.")
+                                    .font(.caption.bold().monospacedDigit())
+                                    .foregroundStyle(.secondary)
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                        .buttonStyle(.plain)
+
                         NavigationLink {
                             WhatsAppMediaView()
                         } label: {

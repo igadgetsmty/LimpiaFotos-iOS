@@ -126,6 +126,17 @@ struct SimilarGroup: Identifiable {
     let itemIds: [String]
 }
 
+struct SocialAlbumGroup: Identifiable {
+    let id: String
+    let title: String
+    let itemIds: [String]
+    let totalBytes: Int64
+    let photosCount: Int
+    let videosCount: Int
+    let systemImage: String
+    let tintColor: Color
+}
+
 struct AnalysisSettings {
     /// Vision feature print distance threshold (lower = stricter). Good range: 0.25 ... 0.70
     var similarityThreshold: Float = 0.48

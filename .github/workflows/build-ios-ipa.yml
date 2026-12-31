@@ -69,9 +69,9 @@ jobs:
                 "category": "utilities",
                 "versions": [
                   {
-                    "version": "1.5.0",
+                    "version": "1.6.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Nuevo módulo de WhatsApp: detecta fotos y videos guardados de WhatsApp en tu fototeca, los ordena por más pesados/videos/fotos para borrarlos con 1 toque (también en Modo Swipe) e incluye acceso directo para limpiar chats internos.",
+                    "localizedDescription": "Nuevo centro Caché y Archivos: medidor de espacio libre real del iPhone, escáner y borrado directo de Descargas/temporales (.ZIP, .IPA, .TMP, PDFs), álbumes de redes sociales (TikTok, Instagram, Facebook, Telegram, CapCut) y guía con accesos directos para limpiar caché de otras apps.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

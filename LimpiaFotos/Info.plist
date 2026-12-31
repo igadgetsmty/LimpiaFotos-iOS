@@ -42,6 +42,11 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>whatsapp</string>
+		<string>instagram</string>
+		<string>fb</string>
+		<string>snssdk1233</string>
+		<string>tiktok</string>
+		<string>tg</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
