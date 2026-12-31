@@ -26,7 +26,7 @@ struct VideosView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("\(analyzer.heavyVideos.count) videos en total")
                                         .font(.headline)
-                                    Text("Ordenados del más pesado al más ligero")
+                                    Text("Toca un video para marcarlo · Mantén presionado (o ▶) para reproducirlo")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -41,15 +41,9 @@ struct VideosView: View {
                             ForEach(Array(analyzer.heavyVideos.enumerated()), id: \.element.id) { idx, video in
                                 let isQueued = analyzer.trashQueue.contains(video.id)
                                 HStack(spacing: 12) {
-                                    Button {
-                                        analyzer.toggleTrash(video.id, reason: "Video pesado")
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    } label: {
-                                        Image(systemName: isQueued ? "checkmark.circle.fill" : "circle")
-                                            .font(.title3)
-                                            .foregroundStyle(isQueued ? .red : .secondary)
-                                    }
-                                    .buttonStyle(.plain)
+                                    Image(systemName: isQueued ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(isQueued ? .red : .secondary)
 
                                     Color(.secondarySystemFill)
                                         .frame(width: 84, height: 56)
@@ -57,6 +51,18 @@ struct VideosView: View {
                                             AssetThumbnailView(asset: video.asset, targetSize: CGSize(width: 180, height: 120))
                                         }
                                         .clipped()
+                                        .overlay {
+                                            Button {
+                                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                                previewItem = video
+                                            } label: {
+                                                Image(systemName: "play.circle.fill")
+                                                    .font(.title3)
+                                                    .foregroundStyle(.white.opacity(0.92))
+                                                    .shadow(radius: 3)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
                                         .overlay(alignment: .bottomTrailing) {
                                             Text(Formatters.duration(video.duration))
                                                 .font(.caption2.bold().monospacedDigit())
@@ -65,11 +71,9 @@ struct VideosView: View {
                                                 .background(.black.opacity(0.75))
                                                 .foregroundStyle(.white)
                                                 .clipShape(RoundedRectangle(cornerRadius: 4))
-                                                .padding(4)
+                                                .padding(3)
                                         }
                                         .clipShape(RoundedRectangle(cornerRadius: 8))
-                                        .contentShape(Rectangle())
-                                        .onTapGesture { previewItem = video }
 
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text("#\(idx + 1) · \(video.filename)")
@@ -96,7 +100,6 @@ struct VideosView: View {
                                             }
                                         }
                                     }
-                                    .onTapGesture { previewItem = video }
 
                                     Spacer()
 
@@ -105,6 +108,16 @@ struct VideosView: View {
                                         .foregroundStyle(isQueued ? .red : .primary)
                                 }
                                 .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                                .listRowBackground(isQueued ? Color.red.opacity(0.08) : nil)
+                                .onTapGesture {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    analyzer.toggleTrash(video.id, reason: "Video pesado")
+                                }
+                                .onLongPressGesture(minimumDuration: 0.35) {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                    previewItem = video
+                                }
                             }
                         }
                     }

@@ -32,7 +32,7 @@ struct DuplicatesView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(analyzer.duplicateGroups.count) grupo(s) idénticos")
                                     .font(.headline)
-                                Text("Espacio recuperable: \(Formatters.bytes(analyzer.duplicateWastedBytes))")
+                                Text("Espacio recuperable: \(Formatters.bytes(analyzer.duplicateWastedBytes)) · Toca para marcar, mantén para ver")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -105,7 +105,8 @@ struct DuplicatesView: View {
     }
 }
 
-/// Reusable grid card for Duplicates, Similar, and Quality views
+/// Reusable grid card for Duplicates, Similar, Categories, and Quality views.
+/// Tap anywhere on the card to select/deselect; long-press (or tap the expand/play icon) to preview.
 struct MediaGridTile: View {
     let item: MediaItem
     let badgeText: String
@@ -117,23 +118,36 @@ struct MediaGridTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Color(.secondarySystemFill)
-                .frame(height: 130)
+                .frame(height: 132)
                 .overlay {
                     AssetThumbnailView(asset: item.asset, targetSize: CGSize(width: 280, height: 220))
                 }
                 .clipped()
-                .contentShape(Rectangle())
-                .onTapGesture { onTapPreview() }
-                .overlay(alignment: .topLeading) {
-                    if item.isCloudOnly {
-                        Image(systemName: "icloud")
-                            .font(.caption2.bold())
-                            .padding(5)
-                            .background(.black.opacity(0.65))
-                            .foregroundStyle(.white)
-                            .clipShape(Circle())
-                            .padding(6)
+                .overlay {
+                    if isQueued {
+                        Color.red.opacity(0.24)
                     }
+                }
+                .overlay(alignment: .topLeading) {
+                    HStack(spacing: 4) {
+                        Image(systemName: isQueued ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isQueued ? .red : .white.opacity(0.92))
+                            .background(
+                                Circle()
+                                    .fill(isQueued ? Color.white : Color.black.opacity(0.35))
+                                    .padding(2)
+                            )
+                        if item.isCloudOnly {
+                            Image(systemName: "icloud")
+                                .font(.caption2.bold())
+                                .padding(5)
+                                .background(.black.opacity(0.65))
+                                .foregroundStyle(.white)
+                                .clipShape(Circle())
+                        }
+                    }
+                    .padding(6)
                 }
                 .overlay(alignment: .topTrailing) {
                     Text(badgeText)
@@ -152,16 +166,21 @@ struct MediaGridTile: View {
                                 .font(.caption2.bold().monospacedDigit())
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(.black.opacity(0.7))
+                                .background(.black.opacity(0.75))
                                 .foregroundStyle(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 5))
                         }
                         Spacer()
-                        Button(action: onToggleTrash) {
-                            Image(systemName: isQueued ? "checkmark.circle.fill" : "circle")
-                                .font(.title3)
-                                .foregroundStyle(isQueued ? .red : .white)
-                                .shadow(radius: 2)
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            onTapPreview()
+                        } label: {
+                            Image(systemName: item.isVideo ? "play.fill" : "arrow.up.left.and.arrow.down.right")
+                                .font(.caption2.bold())
+                                .padding(6)
+                                .background(.black.opacity(0.62))
+                                .foregroundStyle(.white)
+                                .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -170,7 +189,7 @@ struct MediaGridTile: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .stroke(isQueued ? Color.red : Color.clear, lineWidth: 2.5)
+                        .stroke(isQueued ? Color.red : Color.clear, lineWidth: 3)
                 )
 
             VStack(alignment: .leading, spacing: 2) {
@@ -184,5 +203,14 @@ struct MediaGridTile: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onToggleTrash()
+        }
+        .onLongPressGesture(minimumDuration: 0.35) {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            onTapPreview()
+        }
     }
 }
