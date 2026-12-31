@@ -29,7 +29,12 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var lastFreedBytes: Int64 = 0
 
     private var featurePrints: [String: VNFeaturePrintObservation] = [:]
+    private var deletedIds = Set<String>()
     private var scanCancelled: Bool = false
+
+    var cloudOnlyCount: Int {
+        allItems.filter { $0.isCloudOnly }.count
+    }
 
     var totalBytes: Int64 {
         allItems.reduce(0) { $0 + $1.sizeBytes }
@@ -106,6 +111,7 @@ final class PhotoAnalyzer: ObservableObject {
         guard !isScanning else { return }
         isScanning = true
         scanCancelled = false
+        deletedIds.removeAll()
         progress = 0.01
         errorMessage = nil
         statusMessage = "Abriendo fototeca..."
@@ -158,6 +164,8 @@ final class PhotoAnalyzer: ObservableObject {
             let batchItems: [MediaItem] = await Task.detached(priority: .userInitiated) {
                 var out: [MediaItem] = []
                 out.reserveCapacity(slice.count)
+                let sizeSel = NSSelectorFromString("fileSize")
+                let localSel = NSSelectorFromString("locallyAvailable")
                 autoreleasepool {
                     for asset in slice {
                         let resources = PHAssetResource.assetResources(for: asset)
@@ -165,7 +173,14 @@ final class PhotoAnalyzer: ObservableObject {
                             $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo
                         }) ?? resources.first
 
-                        let size = (primary?.value(forKey: "fileSize") as? Int64) ?? 0
+                        let size: Int64 = {
+                            guard let p = primary, p.responds(to: sizeSel) else { return 0 }
+                            return (p.value(forKey: "fileSize") as? Int64) ?? 0
+                        }()
+                        let isCloudOnly: Bool = {
+                            guard let p = primary, p.responds(to: localSel) else { return false }
+                            return !((p.value(forKey: "locallyAvailable") as? Bool) ?? true)
+                        }()
                         let fname = primary?.originalFilename ?? (asset.mediaType == .video ? "Video.MOV" : "Foto.HEIC")
                         let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
 
@@ -179,7 +194,8 @@ final class PhotoAnalyzer: ObservableObject {
                             pixelHeight: asset.pixelHeight,
                             duration: asset.duration,
                             creationDate: asset.creationDate,
-                            isScreenshot: isShot
+                            isScreenshot: isShot,
+                            isCloudOnly: isCloudOnly
                         ))
                     }
                 }
@@ -196,8 +212,7 @@ final class PhotoAnalyzer: ObservableObject {
         // while exact duplicates & Apple Vision run progressively in the background!
         let existingIds = Set(workingItems.map(\.id))
         trashQueue = trashQueue.intersection(existingIds)
-        allItems = workingItems
-        recomputeGroups(using: currentSettings)
+        publishWorkingItems(workingItems, settings: currentSettings)
         hasCompletedScan = true
 
         if scanCancelled {
@@ -207,7 +222,7 @@ final class PhotoAnalyzer: ObservableObject {
 
         // Phase 2: Exact duplicate detection (group by exact fileSize > 0, then stream SHA-256)
         statusMessage = "Buscando duplicados exactos..."
-        let sizeBuckets = Dictionary(grouping: workingItems.indices.filter { workingItems[$0].sizeBytes > 0 }) {
+        let sizeBuckets = Dictionary(grouping: workingItems.indices.filter { workingItems[$0].sizeBytes > 0 && !workingItems[$0].isCloudOnly }) {
             workingItems[$0].sizeBytes
         }
         let dupCandidateIndices = sizeBuckets.values.filter { $0.count >= 2 }.flatMap { $0 }
@@ -216,6 +231,7 @@ final class PhotoAnalyzer: ObservableObject {
             let totalDupCands = dupCandidateIndices.count
             for (step, idx) in dupCandidateIndices.enumerated() {
                 if scanCancelled { break }
+                if deletedIds.contains(workingItems[idx].id) { continue }
                 let asset = workingItems[idx].asset
                 if let digest = await Self.computeSHA256(for: asset) {
                     workingItems[idx].sha256 = digest
@@ -225,8 +241,7 @@ final class PhotoAnalyzer: ObservableObject {
                     statusMessage = "Duplicados (\(step + 1)/\(totalDupCands))..."
                 }
             }
-            allItems = workingItems
-            recomputeGroups(using: currentSettings)
+            publishWorkingItems(workingItems, settings: currentSettings)
         }
         progress = 0.45
 
@@ -245,6 +260,7 @@ final class PhotoAnalyzer: ObservableObject {
         for (step, idx) in imageIndices.enumerated() {
             if scanCancelled { break }
             let item = workingItems[idx]
+            if deletedIds.contains(item.id) { continue }
             if let cgImage = await Self.requestAnalysisCGImage(for: item.asset) {
                 let metrics = await Task.detached(priority: .utility) { () -> (QualityMetrics, VNFeaturePrintObservation?) in
                     autoreleasepool {
@@ -276,29 +292,31 @@ final class PhotoAnalyzer: ObservableObject {
 
             // Publish intermediate results every 250 photos so Similares & Borrosas fill live
             if step > 0 && step % 250 == 0 {
-                featurePrints = prints
-                allItems = workingItems
-                recomputeGroups(using: currentSettings)
+                featurePrints = prints.filter { !deletedIds.contains($0.key) }
+                publishWorkingItems(workingItems, settings: currentSettings)
             }
         }
 
-        featurePrints = prints
-        allItems = workingItems
+        featurePrints = prints.filter { !deletedIds.contains($0.key) }
         progress = 0.96
         statusMessage = "Agrupando resultados..."
-
-        recomputeGroups(using: currentSettings)
+        publishWorkingItems(workingItems, settings: currentSettings)
 
         progress = 1.0
         statusMessage = scanCancelled
-            ? "Análisis detenido (\(workingItems.count) archivos)"
-            : "Análisis completado (\(workingItems.count) archivos)"
+            ? "Análisis detenido (\(allItems.count) archivos)"
+            : "Análisis completado (\(allItems.count) archivos)"
+    }
+
+    private func publishWorkingItems(_ items: [MediaItem], settings: AnalysisSettings) {
+        allItems = items.filter { !deletedIds.contains($0.id) }
+        recomputeGroups(using: settings)
     }
 
     /// Recomputes duplicates, Vision similarity clusters, and quality flags immediately when user adjusts sliders.
     func recomputeGroups(using customSettings: AnalysisSettings? = nil) {
         let cfg = customSettings ?? settings
-        var updated = allItems
+        var updated = allItems.filter { !deletedIds.contains($0.id) }
 
         // 1. Flag blurry, dark, screenshots, heavy videos
         let minHeavyBytes = Int64(cfg.heavyVideoMinMB * 1_048_576.0)
@@ -471,6 +489,7 @@ final class PhotoAnalyzer: ObservableObject {
                 PHAssetChangeRequest.deleteAssets(assetsToDelete as NSArray)
             }
             let deletedSet = Set(targetIds)
+            deletedIds.formUnion(deletedSet)
             allItems.removeAll { deletedSet.contains($0.id) }
             for id in targetIds {
                 featurePrints.removeValue(forKey: id)

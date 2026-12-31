@@ -61,63 +61,62 @@ struct ContentView: View {
     }
 
     private var mainTabView: some View {
-        ZStack(alignment: .top) {
-            TabView(selection: $selectedTab) {
-                OverviewView(selectedTab: $selectedTab, analyzeSection: $analyzeSection)
-                    .tabItem {
-                        Label("Resumen", systemImage: "chart.pie.fill")
-                    }
-                    .tag(AppTab.overview)
-
-                NavigationStack {
-                    VStack(spacing: 0) {
-                        Picker("Categoría", selection: $analyzeSection) {
-                            ForEach(AnalyzeSection.allCases) { sec in
-                                Text(sec.rawValue).tag(sec)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal)
-                        .padding(.vertical, 8)
-                        .background(Color(.systemGroupedBackground))
-
-                        switch analyzeSection {
-                        case .duplicates:
-                            DuplicatesView()
-                        case .similar:
-                            SimilarView()
-                        case .quality:
-                            QualityView()
-                        }
-                    }
-                    .navigationTitle(analyzeSection.rawValue)
-                    .navigationBarTitleDisplayMode(.inline)
-                }
+        TabView(selection: $selectedTab) {
+            OverviewView(selectedTab: $selectedTab, analyzeSection: $analyzeSection)
                 .tabItem {
-                    Label("Analizar", systemImage: "sparkles.rectangle.stack.fill")
+                    Label("Resumen", systemImage: "chart.pie.fill")
                 }
-                .tag(AppTab.analyze)
+                .tag(AppTab.overview)
 
-                VideosView()
-                    .tabItem {
-                        Label("Videos", systemImage: "film.fill")
+            NavigationStack {
+                VStack(spacing: 0) {
+                    Picker("Categoría", selection: $analyzeSection) {
+                        ForEach(AnalyzeSection.allCases) { sec in
+                            Text(sec.rawValue).tag(sec)
+                        }
                     }
-                    .tag(AppTab.videos)
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(Color(.systemGroupedBackground))
 
-                SwipeView()
-                    .tabItem {
-                        Label("Swipe", systemImage: "hand.draw.fill")
+                    switch analyzeSection {
+                    case .duplicates:
+                        DuplicatesView()
+                    case .similar:
+                        SimilarView()
+                    case .quality:
+                        QualityView()
                     }
-                    .tag(AppTab.swipe)
-
-                TrashQueueView()
-                    .tabItem {
-                        Label("Papelera", systemImage: "trash.fill")
-                    }
-                    .badge(analyzer.trashQueue.count)
-                    .tag(AppTab.trash)
+                }
+                .navigationTitle(analyzeSection.rawValue)
+                .navigationBarTitleDisplayMode(.inline)
             }
+            .tabItem {
+                Label("Analizar", systemImage: "sparkles.rectangle.stack.fill")
+            }
+            .tag(AppTab.analyze)
 
+            VideosView()
+                .tabItem {
+                    Label("Videos", systemImage: "film.fill")
+                }
+                .tag(AppTab.videos)
+
+            SwipeView()
+                .tabItem {
+                    Label("Swipe", systemImage: "hand.draw.fill")
+                }
+                .tag(AppTab.swipe)
+
+            TrashQueueView()
+                .tabItem {
+                    Label("Papelera", systemImage: "trash.fill")
+                }
+                .badge(analyzer.trashQueue.count)
+                .tag(AppTab.trash)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
             if analyzer.isScanning && analyzer.hasCompletedScan {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -136,12 +135,12 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.vertical, 8)
                 .background(.ultraThinMaterial)
                 .clipShape(Capsule())
-                .shadow(radius: 4)
+                .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
                 .padding(.horizontal)
-                .padding(.top, 4)
+                .padding(.vertical, 4)
             }
         }
     }

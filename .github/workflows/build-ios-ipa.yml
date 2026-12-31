@@ -69,9 +69,9 @@ jobs:
                 "category": "utilities",
                 "versions": [
                   {
-                    "version": "1.1.0",
+                    "version": "1.2.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Escaneo progresivo mucho más rápido para fototecas grandes: progreso en vivo al leer tamaños, acceso inmediato a Videos pesados y Capturas mientras Vision analiza en segundo plano, y botón de pausa.",
+                    "localizedDescription": "Corrige refresco inmediato al borrar durante el escaneo (sin tarjetas fantasma), corrige recorte visual en cuadrícula de duplicados/similares, añade indicador iCloud y mejora la barra superior de progreso.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

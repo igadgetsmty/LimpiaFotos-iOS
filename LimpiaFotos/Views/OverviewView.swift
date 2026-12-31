@@ -64,6 +64,15 @@ struct OverviewView: View {
                             .font(.caption)
                         }
 
+                        if analyzer.cloudOnlyCount > 0 {
+                            Label(
+                                "\(analyzer.cloudOnlyCount) archivo(s) solo en iCloud (no se descargan al analizar; al borrarlos se eliminan también de iCloud)",
+                                systemImage: "icloud"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+
                         if analyzer.lastFreedBytes > 0 {
                             Label(
                                 "Liberado en esta sesión: \(Formatters.bytes(analyzer.lastFreedBytes))",

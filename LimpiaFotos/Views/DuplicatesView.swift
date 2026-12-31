@@ -116,24 +116,36 @@ struct MediaGridTile: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .topTrailing) {
-                AssetThumbnailView(asset: item.asset, targetSize: CGSize(width: 280, height: 220))
-                    .frame(height: 130)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-                    .onTapGesture { onTapPreview() }
-
-                Text(badgeText)
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(badgeColor.opacity(0.92))
-                    .foregroundStyle(.white)
-                    .clipShape(Capsule())
-                    .padding(6)
-
-                VStack {
-                    Spacer()
+            Color(.secondarySystemFill)
+                .frame(height: 130)
+                .overlay {
+                    AssetThumbnailView(asset: item.asset, targetSize: CGSize(width: 280, height: 220))
+                }
+                .clipped()
+                .contentShape(Rectangle())
+                .onTapGesture { onTapPreview() }
+                .overlay(alignment: .topLeading) {
+                    if item.isCloudOnly {
+                        Image(systemName: "icloud")
+                            .font(.caption2.bold())
+                            .padding(5)
+                            .background(.black.opacity(0.65))
+                            .foregroundStyle(.white)
+                            .clipShape(Circle())
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    Text(badgeText)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(badgeColor.opacity(0.92))
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                        .padding(6)
+                }
+                .overlay(alignment: .bottom) {
                     HStack {
                         if item.isVideo {
                             Text(Formatters.duration(item.duration))
@@ -151,15 +163,15 @@ struct MediaGridTile: View {
                                 .foregroundStyle(isQueued ? .red : .white)
                                 .shadow(radius: 2)
                         }
+                        .buttonStyle(.plain)
                     }
                     .padding(6)
                 }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(isQueued ? Color.red : Color.clear, lineWidth: 2.5)
-            )
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(isQueued ? Color.red : Color.clear, lineWidth: 2.5)
+                )
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.filename)
@@ -171,5 +183,6 @@ struct MediaGridTile: View {
                     .lineLimit(1)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

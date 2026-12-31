@@ -21,6 +21,7 @@ struct MediaItem: Identifiable, Hashable {
     let duration: TimeInterval
     let creationDate: Date?
     let isScreenshot: Bool
+    let isCloudOnly: Bool
 
     var sharpness: Double = 0
     var brightness: Double = 128

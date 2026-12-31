@@ -51,28 +51,36 @@ struct VideosView: View {
                                     }
                                     .buttonStyle(.plain)
 
-                                    ZStack(alignment: .bottomTrailing) {
-                                        AssetThumbnailView(asset: video.asset, targetSize: CGSize(width: 180, height: 120))
-                                            .frame(width: 84, height: 56)
-                                            .clipped()
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                                        Text(Formatters.duration(video.duration))
-                                            .font(.caption2.bold().monospacedDigit())
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 2)
-                                            .background(.black.opacity(0.75))
-                                            .foregroundStyle(.white)
-                                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                                            .padding(4)
-                                    }
-                                    .onTapGesture { previewItem = video }
+                                    Color(.secondarySystemFill)
+                                        .frame(width: 84, height: 56)
+                                        .overlay {
+                                            AssetThumbnailView(asset: video.asset, targetSize: CGSize(width: 180, height: 120))
+                                        }
+                                        .clipped()
+                                        .overlay(alignment: .bottomTrailing) {
+                                            Text(Formatters.duration(video.duration))
+                                                .font(.caption2.bold().monospacedDigit())
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(.black.opacity(0.75))
+                                                .foregroundStyle(.white)
+                                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                                .padding(4)
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { previewItem = video }
 
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text("#\(idx + 1) · \(video.filename)")
                                             .font(.subheadline.bold())
                                             .lineLimit(1)
                                         HStack(spacing: 6) {
+                                            if video.isCloudOnly {
+                                                Image(systemName: "icloud")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
                                             if !video.resolutionLabel.isEmpty {
                                                 Text(video.resolutionLabel)
                                                     .font(.caption2.bold())
