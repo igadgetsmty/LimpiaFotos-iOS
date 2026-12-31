@@ -8,6 +8,7 @@ struct SwipeView: View {
     @State private var currentIndex: Int = 0
     @State private var history: [(id: String, action: SwipeDecision)] = []
     @State private var dragOffset: CGSize = .zero
+    @State private var isTransitioning: Bool = false
     @State private var previewItem: MediaItem?
 
     enum SwipeDecision {
@@ -15,8 +16,14 @@ struct SwipeView: View {
     }
 
     private var currentItem: MediaItem? {
-        guard currentIndex < queueIds.count else { return nil }
-        return analyzer.itemsById[queueIds[currentIndex]]
+        var idx = currentIndex
+        while idx < queueIds.count {
+            if let item = analyzer.itemsById[queueIds[idx]] {
+                return item
+            }
+            idx += 1
+        }
+        return nil
     }
 
     var body: some View {
@@ -55,7 +62,7 @@ struct SwipeView: View {
                         Label("Deshacer", systemImage: "arrow.uturn.backward")
                             .font(.caption.bold())
                     }
-                    .disabled(history.isEmpty)
+                    .disabled(history.isEmpty || isTransitioning)
                 }
                 .padding(.horizontal)
 
@@ -65,14 +72,17 @@ struct SwipeView: View {
                     // Swipeable Card
                     ZStack {
                         swipeCard(for: item)
+                            .id(item.id)
                             .offset(x: dragOffset.width, y: dragOffset.height * 0.25)
                             .rotationEffect(.degrees(Double(dragOffset.width) / 22.0))
                             .gesture(
                                 DragGesture()
                                     .onChanged { value in
+                                        guard !isTransitioning else { return }
                                         dragOffset = value.translation
                                     }
                                     .onEnded { value in
+                                        guard !isTransitioning else { return }
                                         if value.translation.width > 105 {
                                             performDecision(.keep)
                                         } else if value.translation.width < -105 {
@@ -101,6 +111,7 @@ struct SwipeView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.red)
+                        .disabled(isTransitioning)
 
                         Button {
                             performDecision(.skip)
@@ -110,6 +121,7 @@ struct SwipeView: View {
                                 .padding(.horizontal, 14)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(isTransitioning)
 
                         Button {
                             performDecision(.keep)
@@ -121,6 +133,7 @@ struct SwipeView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.green)
+                        .disabled(isTransitioning)
                     }
                     .padding(.horizontal)
                     .padding(.bottom, 12)
@@ -152,6 +165,8 @@ struct SwipeView: View {
             .onAppear {
                 if queueIds.isEmpty {
                     rebuildQueue()
+                } else {
+                    advancePastDeleted()
                 }
             }
             .sheet(item: $previewItem) { item in
@@ -173,10 +188,15 @@ struct SwipeView: View {
                     targetSize: CGSize(width: 900, height: 900),
                     contentMode: .fit
                 )
-                .onTapGesture { previewItem = item }
+                .id(item.id)
+                .onTapGesture {
+                    guard !isTransitioning else { return }
+                    previewItem = item
+                }
 
                 if item.isVideo {
                     Button {
+                        guard !isTransitioning else { return }
                         previewItem = item
                     } label: {
                         Image(systemName: "play.circle.fill")
@@ -258,6 +278,8 @@ struct SwipeView: View {
         case .suggested:
             let flagged = items.filter { !$0.flags.isEmpty }
             filtered = flagged.isEmpty ? items : flagged
+        case .icloud:
+            filtered = items.filter { $0.isCloudOnly }.sorted { $0.sizeBytes > $1.sizeBytes }
         case .whatsapp:
             filtered = items.filter { $0.isFromWhatsApp }.sorted { $0.sizeBytes > $1.sizeBytes }
         case .all:
@@ -275,11 +297,25 @@ struct SwipeView: View {
         currentIndex = 0
         history.removeAll()
         dragOffset = .zero
+        isTransitioning = false
+    }
+
+    private func advancePastDeleted() {
+        while currentIndex < queueIds.count && analyzer.itemsById[queueIds[currentIndex]] == nil {
+            currentIndex += 1
+        }
     }
 
     private func performDecision(_ decision: SwipeDecision) {
-        guard let item = currentItem else { return }
+        guard !isTransitioning else { return }
+        advancePastDeleted()
+        guard currentIndex < queueIds.count,
+              let item = analyzer.itemsById[queueIds[currentIndex]] else {
+            return
+        }
 
+        isTransitioning = true
+        let decidedIndex = currentIndex
         let targetX: CGFloat = decision == .keep ? 420 : (decision == .trash ? -420 : 0)
         let targetY: CGFloat = decision == .skip ? -180 : 0
 
@@ -296,17 +332,23 @@ struct SwipeView: View {
         history.append((id: item.id, action: decision))
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            currentIndex += 1
+            currentIndex = decidedIndex + 1
+            advancePastDeleted()
             dragOffset = .zero
+            isTransitioning = false
         }
     }
 
     private func undoLast() {
-        guard let last = history.popLast() else { return }
+        guard !isTransitioning, let last = history.popLast() else { return }
         if last.action == .trash {
             analyzer.restoreFromTrash([last.id])
         }
-        currentIndex = max(0, currentIndex - 1)
+        if let idx = queueIds.firstIndex(of: last.id) {
+            currentIndex = idx
+        } else {
+            currentIndex = max(0, currentIndex - 1)
+        }
         dragOffset = .zero
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
     }

@@ -80,13 +80,13 @@ struct MediaItem: Identifiable, Hashable {
     let asset: PHAsset
     let filename: String
     let isVideo: Bool
-    let sizeBytes: Int64
+    var sizeBytes: Int64
     let pixelWidth: Int
     let pixelHeight: Int
     let duration: TimeInterval
     let creationDate: Date?
     let isScreenshot: Bool
-    let isCloudOnly: Bool
+    var isCloudOnly: Bool
 
     var sharpness: Double = 0
     var brightness: Double = 128
@@ -162,6 +162,7 @@ struct AnalysisSettings {
 
 enum SwipeFilter: String, CaseIterable, Identifiable {
     case suggested = "Sugeridas"
+    case icloud = "iCloud"
     case whatsapp = "WhatsApp"
     case all = "Todo"
     case receipts = "Recibos/Docs"

@@ -32,6 +32,7 @@ struct MediaPreviewSheet: View {
                             targetSize: CGSize(width: 1200, height: 1200),
                             contentMode: .fit
                         )
+                        .id(item.id)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

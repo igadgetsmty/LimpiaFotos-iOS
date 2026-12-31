@@ -1,8 +1,32 @@
 import SwiftUI
 
+enum VideoSourceFilter: String, CaseIterable, Identifiable {
+    case all = "Todos"
+    case local = "En iPhone"
+    case icloud = "Solo iCloud"
+
+    var id: String { rawValue }
+}
+
 struct VideosView: View {
     @EnvironmentObject private var analyzer: PhotoAnalyzer
+    @State private var sourceFilter: VideoSourceFilter = .all
     @State private var previewItem: MediaItem?
+
+    private var filteredVideos: [MediaItem] {
+        switch sourceFilter {
+        case .all:
+            return analyzer.heavyVideos
+        case .local:
+            return analyzer.heavyVideos.filter { !$0.isCloudOnly }
+        case .icloud:
+            return analyzer.heavyVideos.filter { $0.isCloudOnly }
+        }
+    }
+
+    private var filteredBytes: Int64 {
+        filteredVideos.reduce(0) { $0 + $1.sizeBytes }
+    }
 
     var body: some View {
         NavigationStack {
@@ -22,23 +46,30 @@ struct VideosView: View {
                 } else {
                     List {
                         Section {
+                            Picker("Origen", selection: $sourceFilter) {
+                                ForEach(VideoSourceFilter.allCases) { f in
+                                    Text(f.rawValue).tag(f)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(analyzer.heavyVideos.count) videos en total")
+                                    Text("\(filteredVideos.count) videos (\(sourceFilter.rawValue.lowercased()))")
                                         .font(.headline)
                                     Text("Toca un video para marcarlo · Mantén presionado (o ▶) para reproducirlo")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Text(Formatters.bytes(analyzer.totalVideoBytes))
+                                Text(Formatters.bytes(filteredBytes))
                                     .font(.headline.monospacedDigit())
-                                    .foregroundStyle(.teal)
+                                    .foregroundStyle(sourceFilter == .icloud ? .cyan : .teal)
                             }
                         }
 
                         Section("Videos más pesados") {
-                            ForEach(Array(analyzer.heavyVideos.enumerated()), id: \.element.id) { idx, video in
+                            ForEach(Array(filteredVideos.enumerated()), id: \.element.id) { idx, video in
                                 let isQueued = analyzer.trashQueue.contains(video.id)
                                 HStack(spacing: 12) {
                                     Image(systemName: isQueued ? "checkmark.circle.fill" : "circle")

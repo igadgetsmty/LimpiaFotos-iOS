@@ -1,6 +1,7 @@
 import BackgroundTasks
 import CryptoKit
 import Foundation
+import Network
 import Photos
 import SwiftUI
 import UIKit
@@ -19,6 +20,7 @@ final class PhotoAnalyzer: ObservableObject {
     static let shared = PhotoAnalyzer()
     static let bgProcessingTaskIdentifier = "com.limpiafotos.app.scan"
     private static let personNamesKey = "limpiafotos_person_names_v1"
+    private static let icloudWiFiKey = "limpiafotos_icloud_wifi_v1"
 
     @Published var authorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published var isScanning: Bool = false
@@ -37,10 +39,19 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var screenshotItems: [MediaItem] = []
     @Published var itemsByCategory: [ImageCategory: [MediaItem]] = [:]
     @Published var whatsappItems: [MediaItem] = []
+    @Published var cloudOnlyItems: [MediaItem] = []
     @Published var socialAlbums: [SocialAlbumGroup] = []
     @Published var personClusters: [PersonCluster] = []
     @Published var isClusteringFaces: Bool = false
     @Published var faceClusteringProgress: Double = 0
+    @Published var isOnWiFi: Bool = false
+    @Published var isAnalyzingICloud: Bool = false
+    @Published var isRefreshingICloudSizes: Bool = false
+    @Published var allowICloudThumbnailWiFi: Bool = UserDefaults.standard.bool(forKey: "limpiafotos_icloud_wifi_v1") {
+        didSet {
+            UserDefaults.standard.set(allowICloudThumbnailWiFi, forKey: Self.icloudWiFiKey)
+        }
+    }
 
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
@@ -50,6 +61,8 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var lastFreedBytes: Int64 = 0
     @Published var cachedCountLoaded: Int = 0
 
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "com.limpiafotos.wifi.monitor")
     private var featurePrints: [String: VNFeaturePrintObservation] = [:]
     private var facePrints: [String: VNFeaturePrintObservation] = [:]
     private var cachedSimilarGroupIds: [[String]] = []
@@ -61,6 +74,16 @@ final class PhotoAnalyzer: ObservableObject {
     private var scanCancelled: Bool = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var wasInterruptedBySystem: Bool = false
+
+    init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let wifi = (path.status == .satisfied) && path.usesInterfaceType(.wifi)
+            Task { @MainActor [weak self] in
+                self?.isOnWiFi = wifi
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
 
     var whatsappTotalBytes: Int64 {
         whatsappItems.reduce(0) { $0 + $1.sizeBytes }
@@ -83,7 +106,43 @@ final class PhotoAnalyzer: ObservableObject {
     }
 
     var cloudOnlyCount: Int {
-        allItems.filter { $0.isCloudOnly }.count
+        cloudOnlyItems.count
+    }
+
+    var cloudOnlyTotalBytes: Int64 {
+        cloudOnlyItems.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    var cloudOnlyVideoBytes: Int64 {
+        cloudOnlyItems.filter { $0.isVideo }.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    var cloudOnlyPhotoBytes: Int64 {
+        max(0, cloudOnlyTotalBytes - cloudOnlyVideoBytes)
+    }
+
+    var cloudOnlyVideosCount: Int {
+        cloudOnlyItems.filter { $0.isVideo }.count
+    }
+
+    var cloudOnlyPhotosCount: Int {
+        max(0, cloudOnlyItems.count - cloudOnlyVideosCount)
+    }
+
+    var cloudUnanalyzedPhotosCount: Int {
+        cloudOnlyItems.filter { !$0.isVideo && (!$0.hasQualityAnalyzed || $0.sharpness < 0) }.count
+    }
+
+    var cloudAnalyzedPhotosCount: Int {
+        max(0, cloudOnlyPhotosCount - cloudUnanalyzedPhotosCount)
+    }
+
+    var localOnlyTotalBytes: Int64 {
+        max(0, totalBytes - cloudOnlyTotalBytes)
+    }
+
+    var localOnlyCount: Int {
+        max(0, allItems.count - cloudOnlyCount)
     }
 
     var totalBytes: Int64 {
@@ -193,11 +252,12 @@ final class PhotoAnalyzer: ObservableObject {
             faceClusteringProgress = 1.0
         }
 
+        let allowNet = allowICloudThumbnailWiFi && isOnWiFi
         var localFacePrints = facePrints
         let total = pending.count
         for (idx, item) in pending.enumerated() {
             if deletedIds.contains(item.id) { continue }
-            if let cgImage = await Self.requestAnalysisCGImage(for: item.asset) {
+            if let cgImage = await Self.requestAnalysisCGImage(for: item.asset, allowNetwork: allowNet) {
                 let fp = await Task.detached(priority: .userInitiated) { () -> VNFeaturePrintObservation? in
                     autoreleasepool {
                         Self.extractPrimaryFaceFeaturePrint(from: cgImage)
@@ -215,6 +275,179 @@ final class PhotoAnalyzer: ObservableObject {
         facePrints = localFacePrints
         recomputeGroups()
         saveCacheCheckpoint()
+    }
+
+    /// Refreshes exact original file sizes and local/iCloud status from Photos metadata (zero downloads).
+    func refreshICloudMetadata() async {
+        guard !isScanning, !isRefreshingICloudSizes, !allItems.isEmpty else { return }
+        isRefreshingICloudSizes = true
+        defer { isRefreshingICloudSizes = false }
+
+        var working = allItems
+        let total = working.count
+        let batchSize = 250
+        var offset = 0
+        while offset < total {
+            let end = min(offset + batchSize, total)
+            let assetsSlice = working[offset..<end].map(\.asset)
+            let updatedMeta: [(Int64, Bool)] = await Task.detached(priority: .userInitiated) {
+                var out: [(Int64, Bool)] = []
+                out.reserveCapacity(assetsSlice.count)
+                autoreleasepool {
+                    for asset in assetsSlice {
+                        let resources = PHAssetResource.assetResources(for: asset)
+                        let size = Self.extractFileSize(from: resources)
+                        let cloudOnly = Self.extractIsCloudOnly(from: resources)
+                        out.append((size, cloudOnly))
+                    }
+                }
+                return out
+            }.value
+
+            for i in 0..<updatedMeta.count {
+                let idx = offset + i
+                if updatedMeta[i].0 > 0 {
+                    working[idx].sizeBytes = updatedMeta[i].0
+                }
+                working[idx].isCloudOnly = updatedMeta[i].1
+            }
+            offset = end
+        }
+
+        publishWorkingItems(working, settings: settings)
+        saveCacheCheckpoint()
+    }
+
+    /// Downloads ONLY tiny (~20 KB, 256×256 fastFormat) thumbnails over Wi-Fi for unanalyzed iCloud-only photos
+    /// so they can be classified (Caras, Tickets, Productos, Borrosas, Similares) without downloading originals or videos.
+    func analyzeICloudThumbnails() async {
+        guard !isScanning else { return }
+        guard isOnWiFi else {
+            errorMessage = "Conéctate a una red Wi-Fi para analizar miniaturas de iCloud sin consumir datos móviles."
+            return
+        }
+
+        let currentSettings = settings
+        var workingItems = allItems
+        let pendingIndices = workingItems.indices.filter { idx in
+            let item = workingItems[idx]
+            return !item.isVideo && item.isCloudOnly && (!item.hasQualityAnalyzed || item.sharpness < 0)
+        }
+
+        guard !pendingIndices.isEmpty else {
+            statusMessage = "Todas las fotos en iCloud ya fueron analizadas"
+            return
+        }
+
+        isScanning = true
+        isAnalyzingICloud = true
+        showScanningBanner = true
+        scanCancelled = false
+        progress = 0.01
+        statusMessage = "Miniaturas iCloud por Wi-Fi (0/\(pendingIndices.count))..."
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            UIApplication.shared.isIdleTimerDisabled = false
+            isAnalyzingICloud = false
+            isScanning = false
+            showScanningBanner = false
+            endExtendedBackgroundExecution()
+        }
+
+        var prints = featurePrints
+        var localFacePrints = facePrints
+        let total = pendingIndices.count
+        let chunkSize = 4
+        var processed = 0
+        var succeeded = 0
+        var stoppedForWiFi = false
+
+        var offset = 0
+        while offset < total {
+            if scanCancelled { break }
+            if !isOnWiFi {
+                stoppedForWiFi = true
+                break
+            }
+
+            let end = min(offset + chunkSize, total)
+            let chunk = Array(pendingIndices[offset..<end]).filter { !deletedIds.contains(workingItems[$0].id) }
+
+            let batchResults: [(Int, ImageAnalysisOutput?)] = await withTaskGroup(of: (Int, ImageAnalysisOutput?).self) { group in
+                for idx in chunk {
+                    let asset = workingItems[idx].asset
+                    let isShot = workingItems[idx].isScreenshot
+                    group.addTask(priority: .utility) {
+                        guard let cgImage = await Self.requestAnalysisCGImage(for: asset, allowNetwork: true) else {
+                            return (idx, nil)
+                        }
+                        let output = autoreleasepool {
+                            Self.analyzeSingleImage(cgImage: cgImage, isScreenshot: isShot)
+                        }
+                        return (idx, output)
+                    }
+                }
+                var collected: [(Int, ImageAnalysisOutput?)] = []
+                collected.reserveCapacity(chunk.count)
+                for await res in group {
+                    collected.append(res)
+                }
+                return collected
+            }
+
+            for (idx, maybeOutput) in batchResults {
+                let item = workingItems[idx]
+                if deletedIds.contains(item.id) { continue }
+                if let analysis = maybeOutput {
+                    workingItems[idx].sharpness = analysis.quality.sharpness
+                    workingItems[idx].brightness = analysis.quality.brightness
+                    workingItems[idx].darkRatio = analysis.quality.darkRatio
+                    workingItems[idx].hasQualityAnalyzed = true
+                    workingItems[idx].category = analysis.category
+                    workingItems[idx].faceCount = analysis.faceCount
+                    workingItems[idx].qualityScore = ImageQualityMetrics.qualityScore(
+                        sharpness: analysis.quality.sharpness,
+                        width: item.pixelWidth,
+                        height: item.pixelHeight,
+                        brightness: analysis.quality.brightness
+                    )
+                    if let fp = analysis.featurePrint {
+                        prints[item.id] = fp
+                    }
+                    if let ffp = analysis.faceFeaturePrint {
+                        localFacePrints[item.id] = ffp
+                    }
+                    succeeded += 1
+                }
+            }
+
+            processed = end
+            progress = min(0.96, max(0.02, Double(processed) / Double(total)))
+            statusMessage = "iCloud Wi-Fi (\(processed)/\(total))..."
+
+            if processed % 120 == 0 && processed < total {
+                featurePrints = prints.filter { !deletedIds.contains($0.key) }
+                facePrints = localFacePrints.filter { !deletedIds.contains($0.key) }
+                publishWorkingItems(workingItems, settings: currentSettings)
+                saveCacheCheckpoint()
+            }
+
+            offset = end
+        }
+
+        featurePrints = prints.filter { !deletedIds.contains($0.key) }
+        facePrints = localFacePrints.filter { !deletedIds.contains($0.key) }
+        publishWorkingItems(workingItems, settings: currentSettings)
+        saveCacheCheckpoint()
+
+        progress = 1.0
+        if stoppedForWiFi {
+            statusMessage = "Pausado: sin Wi-Fi (\(succeeded) fotos iCloud analizadas)"
+        } else if scanCancelled {
+            statusMessage = "Pausado (\(succeeded) fotos iCloud analizadas)"
+        } else {
+            statusMessage = "Listo: \(succeeded) fotos de iCloud analizadas"
+        }
     }
 
     /// Called when the user switches apps or locks the screen: requests extended iOS background time,
@@ -461,23 +694,15 @@ final class PhotoAnalyzer: ObservableObject {
                 let batchItems: [MediaItem] = await Task.detached(priority: .userInitiated) {
                     var out: [MediaItem] = []
                     out.reserveCapacity(slice.count)
-                    let sizeSel = NSSelectorFromString("fileSize")
-                    let localSel = NSSelectorFromString("locallyAvailable")
                     autoreleasepool {
                         for asset in slice {
                             let resources = PHAssetResource.assetResources(for: asset)
                             let primary = resources.first(where: {
-                                $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo
+                                $0.type == .fullSizeVideo || $0.type == .fullSizePhoto || $0.type == .video || $0.type == .photo
                             }) ?? resources.first
 
-                            let size: Int64 = {
-                                guard let p = primary, p.responds(to: sizeSel) else { return 0 }
-                                return (p.value(forKey: "fileSize") as? Int64) ?? 0
-                            }()
-                            let isCloudOnly: Bool = {
-                                guard let p = primary, p.responds(to: localSel) else { return false }
-                                return !((p.value(forKey: "locallyAvailable") as? Bool) ?? true)
-                            }()
+                            let size = Self.extractFileSize(from: resources)
+                            let isCloudOnly = Self.extractIsCloudOnly(from: resources)
                             let fname = primary?.originalFilename ?? (asset.mediaType == .video ? "Video.MOV" : "Foto.HEIC")
                             let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
 
@@ -583,7 +808,8 @@ final class PhotoAnalyzer: ObservableObject {
                 let item = workingItems[idx]
                 if deletedIds.contains(item.id) { continue }
 
-                if let cgImage = await Self.requestAnalysisCGImage(for: item.asset) {
+                let canFetchCloudThumb = allowICloudThumbnailWiFi && isOnWiFi && item.isCloudOnly
+                if let cgImage = await Self.requestAnalysisCGImage(for: item.asset, allowNetwork: canFetchCloudThumb) {
                     let isShot = item.isScreenshot
                     let analysis = await Task.detached(priority: .utility) { () -> ImageAnalysisOutput in
                         autoreleasepool {
@@ -832,6 +1058,7 @@ final class PhotoAnalyzer: ObservableObject {
         screenshotItems = updated.filter { $0.isScreenshot }
         itemsByCategory = catMap
         whatsappItems = updated.filter { $0.isFromWhatsApp }
+        cloudOnlyItems = updated.filter { $0.isCloudOnly }.sorted { $0.sizeBytes > $1.sizeBytes }
 
         let byId = itemsById
         var builtSocial: [SocialAlbumGroup] = []
@@ -1051,28 +1278,86 @@ final class PhotoAnalyzer: ObservableObject {
         }
     }
 
-    nonisolated private static func requestAnalysisCGImage(for asset: PHAsset) async -> CGImage? {
+    nonisolated private static func extractFileSize(from resources: [PHAssetResource]) -> Int64 {
+        let sizeSel = NSSelectorFromString("fileSize")
+        let preferredOrder: [PHAssetResourceType] = [
+            .fullSizeVideo, .fullSizePhoto, .video, .photo
+        ]
+        for resType in preferredOrder {
+            if let res = resources.first(where: { $0.type == resType }),
+               res.responds(to: sizeSel),
+               let num = res.value(forKey: "fileSize") as? NSNumber,
+               num.int64Value > 0 {
+                return num.int64Value
+            }
+        }
+        var largest: Int64 = 0
+        for res in resources where res.responds(to: sizeSel) {
+            if let num = res.value(forKey: "fileSize") as? NSNumber, num.int64Value > largest {
+                largest = num.int64Value
+            }
+        }
+        return largest
+    }
+
+    nonisolated private static func extractIsCloudOnly(from resources: [PHAssetResource]) -> Bool {
+        let localSel = NSSelectorFromString("locallyAvailable")
+        let primary = resources.first(where: {
+            $0.type == .fullSizeVideo || $0.type == .fullSizePhoto || $0.type == .video || $0.type == .photo
+        }) ?? resources.first
+        guard let p = primary, p.responds(to: localSel) else { return false }
+        if let available = p.value(forKey: "locallyAvailable") as? Bool {
+            return !available
+        }
+        if let num = p.value(forKey: "locallyAvailable") as? NSNumber {
+            return !num.boolValue
+        }
+        return false
+    }
+
+    nonisolated private static func requestAnalysisCGImage(for asset: PHAsset, allowNetwork: Bool = false) async -> CGImage? {
         await withCheckedContinuation { continuation in
             let options = PHImageRequestOptions()
             options.deliveryMode = .fastFormat
             options.resizeMode = .fast
-            options.isNetworkAccessAllowed = false
+            options.isNetworkAccessAllowed = allowNetwork
             options.isSynchronous = false
 
             let lock = NSLock()
             var resumed = false
 
-            PHImageManager.default().requestImage(
+            func finish(_ cgImage: CGImage?) {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                lock.unlock()
+                continuation.resume(returning: cgImage)
+            }
+
+            let requestID = PHImageManager.default().requestImage(
                 for: asset,
                 targetSize: CGSize(width: 256, height: 256),
                 contentMode: .aspectFit,
                 options: options
             ) { image, _ in
-                lock.lock()
-                defer { lock.unlock() }
-                guard !resumed else { return }
-                resumed = true
-                continuation.resume(returning: image?.cgImage)
+                finish(image?.cgImage)
+            }
+
+            if allowNetwork {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8.0) {
+                    lock.lock()
+                    let alreadyResumed = resumed
+                    lock.unlock()
+                    if !alreadyResumed {
+                        if requestID != PHInvalidImageRequestID {
+                            PHImageManager.default().cancelImageRequest(requestID)
+                        }
+                        finish(nil)
+                    }
+                }
             }
         }
     }

@@ -10,12 +10,14 @@ struct AssetThumbnailView: View {
     var contentMode: ContentMode = .fill
 
     @State private var image: UIImage?
+    @State private var loadedAssetId: String = ""
     @State private var requestID: PHImageRequestID = PHInvalidImageRequestID
+    @State private var loadGeneration: Int = 0
 
     var body: some View {
         ZStack {
             Color(.secondarySystemFill)
-            if let image {
+            if let image, loadedAssetId == asset.localIdentifier {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
@@ -24,16 +26,21 @@ struct AssetThumbnailView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .onAppear { load() }
+        .onAppear { load(for: asset) }
         .onDisappear { cancel() }
         .onChange(of: asset.localIdentifier) { _ in
             cancel()
             image = nil
-            load()
+            loadedAssetId = ""
+            load(for: asset)
         }
     }
 
-    private func load() {
+    private func load(for targetAsset: PHAsset) {
+        let requestedId = targetAsset.localIdentifier
+        loadGeneration += 1
+        let expectedGen = loadGeneration
+
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.resizeMode = .fast
@@ -43,20 +50,26 @@ struct AssetThumbnailView: View {
         let pxSize = CGSize(width: targetSize.width * scale, height: targetSize.height * scale)
 
         requestID = PHImageManager.default().requestImage(
-            for: asset,
+            for: targetAsset,
             targetSize: pxSize,
             contentMode: contentMode == .fill ? .aspectFill : .aspectFit,
             options: options
-        ) { result, _ in
-            if let result {
-                DispatchQueue.main.async {
-                    self.image = result
+        ) { result, info in
+            let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+            guard !isCancelled, let result else { return }
+            DispatchQueue.main.async {
+                guard self.loadGeneration == expectedGen,
+                      self.asset.localIdentifier == requestedId else {
+                    return
                 }
+                self.image = result
+                self.loadedAssetId = requestedId
             }
         }
     }
 
     private func cancel() {
+        loadGeneration += 1
         if requestID != PHInvalidImageRequestID {
             PHImageManager.default().cancelImageRequest(requestID)
             requestID = PHInvalidImageRequestID

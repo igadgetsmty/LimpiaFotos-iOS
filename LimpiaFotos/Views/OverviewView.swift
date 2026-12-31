@@ -84,12 +84,23 @@ struct OverviewView: View {
                         }
 
                         if analyzer.cloudOnlyCount > 0 {
-                            Label(
-                                "\(analyzer.cloudOnlyCount) archivo(s) solo en iCloud (no se descargan al analizar; al borrarlos se eliminan también de iCloud)",
-                                systemImage: "icloud"
-                            )
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                Label(
+                                    "En iPhone: \(Formatters.bytes(analyzer.localOnlyTotalBytes)) (\(analyzer.localOnlyCount))",
+                                    systemImage: "iphone"
+                                )
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(.primary)
+
+                                Spacer()
+
+                                Label(
+                                    "En iCloud: \(Formatters.bytes(analyzer.cloudOnlyTotalBytes)) (\(analyzer.cloudOnlyCount))",
+                                    systemImage: "icloud.fill"
+                                )
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(.cyan)
+                            }
                         }
 
                         if analyzer.lastFreedBytes > 0 {
@@ -107,6 +118,47 @@ struct OverviewView: View {
 
                     // Quick Action Cards
                     VStack(spacing: 10) {
+                        NavigationLink {
+                            ICloudMediaView()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "icloud.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 40, height: 40)
+                                    .background(Color.cyan)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Solo en iCloud (Peso y Wi-Fi)")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.primary)
+                                    Text(
+                                        analyzer.cloudOnlyCount > 0
+                                            ? "\(analyzer.cloudOnlyPhotosCount) fotos · \(analyzer.cloudOnlyVideosCount) videos · \(analyzer.cloudUnanalyzedPhotosCount) sin analizar"
+                                            : "Ver peso exacto en iCloud y analizar miniaturas por Wi-Fi"
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.leading)
+                                }
+
+                                Spacer()
+
+                                Text(Formatters.bytes(analyzer.cloudOnlyTotalBytes))
+                                    .font(.caption.bold().monospacedDigit())
+                                    .foregroundStyle(.cyan)
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                        .buttonStyle(.plain)
+
                         NavigationLink {
                             StorageCleanerView()
                         } label: {
@@ -313,6 +365,19 @@ struct OverviewView: View {
                                 if !editing { analyzer.recomputeGroups() }
                             }
                         }
+
+                        Divider()
+
+                        Toggle(isOn: $analyzer.allowICloudThumbnailWiFi) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Analizar miniaturas de iCloud en Wi-Fi")
+                                    .font(.caption.bold())
+                                Text("Solo descarga miniaturas ~20 KB (nunca videos ni originales)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .tint(.cyan)
                     }
                     .padding()
                     .background(Color(.secondarySystemGroupedBackground))

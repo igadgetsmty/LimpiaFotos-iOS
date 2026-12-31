@@ -69,9 +69,9 @@ jobs:
                 "category": "utilities",
                 "versions": [
                   {
-                    "version": "1.6.0",
+                    "version": "1.7.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Agrupación de Personas por caras con Vision (y renombrado), nuevas categorías Tickets/Recibos y Productos (códigos de barras/empaques), escáner de Descargas/temporales, álbumes de redes sociales (TikTok/IG/FB/Telegram) y medidor de espacio real del iPhone.",
+                    "localizedDescription": "Nueva sección Solo en iCloud con peso exacto de fotos y videos sin descargarlos, desglose En iPhone vs En iCloud, filtro iCloud en Videos y Swipe, análisis opcional de miniaturas (~20 KB) por Wi-Fi, y corrección de sincronización de imágenes en Modo Swipe.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
