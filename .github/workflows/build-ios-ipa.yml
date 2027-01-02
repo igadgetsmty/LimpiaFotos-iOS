@@ -71,7 +71,7 @@ jobs:
                   {
                     "version": "1.9.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Nueva Bóveda cifrada AES-256-GCM (.lfvault) con Face ID para cifrar fotos, videos 4K y documentos hacia Google Drive o Telegram (solo legibles dentro de LimpiaFotos con visor integrado de video/fotos/QuickLook), más corrección completa del respaldo de videos a Google Drive.",
+                    "localizedDescription": "Nueva Bóveda cifrada AES-256-GCM (.lfvault) con Face ID para Drive y Telegram (fotos, videos 4K y documentos), nueva sección Álbum Oculto protegida con Face ID separada de las fotos normales, y corrección completa del respaldo de videos a Google Drive.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

@@ -160,6 +160,43 @@ struct OverviewView: View {
                         .buttonStyle(.plain)
 
                         NavigationLink {
+                            HiddenMediaView()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "eye.slash.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 40, height: 40)
+                                    .background(Color.purple)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Álbum Oculto (Face ID)")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.primary)
+                                    Text("Depura fotos y videos ocultos aparte · Nunca se mezclan con normales")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.leading)
+                                }
+
+                                Spacer()
+
+                                Image(systemName: "lock.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.purple)
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                        .buttonStyle(.plain)
+
+                        NavigationLink {
                             BackupToDriveView()
                         } label: {
                             HStack(spacing: 12) {

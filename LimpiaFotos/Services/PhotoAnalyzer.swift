@@ -60,6 +60,10 @@ final class PhotoAnalyzer: ObservableObject {
     /// Incoming `.lfvault` file opened from Telegram, Google Drive, or Files
     @Published var incomingVaultURL: URL?
 
+    /// Strictly isolated Hidden album items (loaded ONLY after Face ID unlock, never mixed with allItems)
+    @Published var hiddenItems: [MediaItem] = []
+    @Published var isLoadingHidden: Bool = false
+
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
     @Published var trashOrder: [String] = []
@@ -298,6 +302,102 @@ final class PhotoAnalyzer: ObservableObject {
         guard !ids.isEmpty else { return }
         backedUpIds.subtract(ids)
         UserDefaults.standard.set(Array(backedUpIds), forKey: Self.backedUpKey)
+    }
+
+    /// Loads ONLY Hidden album photos & videos on demand (strictly isolated from `allItems`).
+    func loadHiddenItems() async {
+        guard !isLoadingHidden else { return }
+        isLoadingHidden = true
+        defer { isLoadingHidden = false }
+
+        let loaded: [MediaItem] = await Task.detached(priority: .userInitiated) {
+            var assets: [PHAsset] = []
+            let fetchOpts = PHFetchOptions()
+            fetchOpts.includeHiddenAssets = true
+            fetchOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+
+            let hiddenAlbums = PHAssetCollection.fetchAssetCollections(
+                with: .smartAlbum,
+                subtype: .smartAlbumAllHidden,
+                options: nil
+            )
+            hiddenAlbums.enumerateObjects { collection, _, _ in
+                let result = PHAsset.fetchAssets(in: collection, options: fetchOpts)
+                result.enumerateObjects { asset, _, _ in
+                    if asset.mediaType == .image || asset.mediaType == .video {
+                        assets.append(asset)
+                    }
+                }
+            }
+
+            if assets.isEmpty {
+                let fallbackOpts = PHFetchOptions()
+                fallbackOpts.includeHiddenAssets = true
+                fallbackOpts.predicate = NSPredicate(format: "isHidden == YES")
+                fallbackOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+                let allHidden = PHAsset.fetchAssets(with: fallbackOpts)
+                allHidden.enumerateObjects { asset, _, _ in
+                    if asset.mediaType == .image || asset.mediaType == .video {
+                        assets.append(asset)
+                    }
+                }
+            }
+
+            var out: [MediaItem] = []
+            out.reserveCapacity(assets.count)
+            autoreleasepool {
+                for asset in assets {
+                    let resources = PHAssetResource.assetResources(for: asset)
+                    let primary = resources.first(where: {
+                        $0.type == .fullSizeVideo || $0.type == .fullSizePhoto || $0.type == .video || $0.type == .photo
+                    }) ?? resources.first
+                    let size = Self.extractFileSize(from: resources)
+                    let cloudOnly = Self.extractIsCloudOnly(from: resources)
+                    let fname = primary?.originalFilename ?? (asset.mediaType == .video ? "Video.MOV" : "Foto.HEIC")
+                    out.append(MediaItem(
+                        id: asset.localIdentifier,
+                        asset: asset,
+                        filename: fname,
+                        isVideo: asset.mediaType == .video,
+                        sizeBytes: size,
+                        pixelWidth: asset.pixelWidth,
+                        pixelHeight: asset.pixelHeight,
+                        duration: asset.duration,
+                        creationDate: asset.creationDate,
+                        isScreenshot: asset.mediaSubtypes.contains(.photoScreenshot),
+                        isCloudOnly: cloudOnly
+                    ))
+                }
+            }
+            return out
+        }.value
+
+        hiddenItems = loaded
+    }
+
+    func clearHiddenItemsFromMemory() {
+        hiddenItems = []
+    }
+
+    /// Deletes ONLY selected Hidden assets via native PhotoKit dialog (never touches normal trashQueue).
+    func deleteHiddenAssets(_ ids: [String]) async -> Bool {
+        let idSet = Set(ids)
+        let targets = hiddenItems.filter { idSet.contains($0.id) }
+        guard !targets.isEmpty else { return false }
+
+        let assetsToDelete = targets.map(\.asset)
+        let bytesToFree = targets.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(assetsToDelete as NSArray)
+            }
+            hiddenItems.removeAll { idSet.contains($0.id) }
+            lastFreedBytes += bytesToFree
+            return true
+        } catch {
+            errorMessage = "No se completó la eliminación de ocultos: \(error.localizedDescription)"
+            return false
+        }
     }
 
     /// Runs on-device FaceNet (InceptionResNetV1 Core ML) with eye-levelled Vision alignment
