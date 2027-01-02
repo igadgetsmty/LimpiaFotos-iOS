@@ -69,9 +69,9 @@ jobs:
                 "category": "utilities",
                 "versions": [
                   {
-                    "version": "1.8.0",
+                    "version": "1.9.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Reconocimiento facial real con FaceNet (Core ML + Neural Engine, alineación de ojos, fotos grupales, avatares recortados al rostro, deslizador en vivo y botón Unir personas) y nuevo módulo de Respaldo de videos a Google Drive (4 TB) con lotes seguros y marca Drive ✓.",
+                    "localizedDescription": "Nueva Bóveda cifrada AES-256-GCM (.lfvault) con Face ID para cifrar fotos, videos 4K y documentos hacia Google Drive o Telegram (solo legibles dentro de LimpiaFotos con visor integrado de video/fotos/QuickLook), más corrección completa del respaldo de videos a Google Drive.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

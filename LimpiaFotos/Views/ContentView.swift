@@ -59,6 +59,22 @@ struct ContentView: View {
         } message: {
             Text(analyzer.errorMessage ?? "")
         }
+        .sheet(isPresented: Binding(
+            get: { analyzer.incomingVaultURL != nil },
+            set: { if !$0 { analyzer.incomingVaultURL = nil } }
+        )) {
+            if let url = analyzer.incomingVaultURL {
+                NavigationStack {
+                    VaultView(incomingVaultURL: url)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarLeading) {
+                                Button("Cerrar") { analyzer.incomingVaultURL = nil }
+                            }
+                        }
+                }
+                .environmentObject(analyzer)
+            }
+        }
     }
 
     private var mainTabView: some View {

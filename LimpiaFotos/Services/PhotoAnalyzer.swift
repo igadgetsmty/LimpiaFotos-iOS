@@ -57,6 +57,8 @@ final class PhotoAnalyzer: ObservableObject {
 
     /// Video/photo IDs confirmed backed up to Google Drive
     @Published var backedUpIds: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "limpiafotos_backed_up_drive_v1") ?? [])
+    /// Incoming `.lfvault` file opened from Telegram, Google Drive, or Files
+    @Published var incomingVaultURL: URL?
 
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []

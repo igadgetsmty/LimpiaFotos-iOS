@@ -119,6 +119,47 @@ struct OverviewView: View {
                     // Quick Action Cards
                     VStack(spacing: 10) {
                         NavigationLink {
+                            VaultView()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 40, height: 40)
+                                    .background(Color.indigo)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Bóveda cifrada (Drive y Telegram)")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.primary)
+                                    Text("Cifra fotos, videos y documentos AES-256 (.lfvault) · Solo legibles aquí")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.leading)
+                                }
+
+                                Spacer()
+
+                                Text("AES-256")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(Color.indigo.opacity(0.15))
+                                    .foregroundStyle(.indigo)
+                                    .clipShape(Capsule())
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                        .buttonStyle(.plain)
+
+                        NavigationLink {
                             BackupToDriveView()
                         } label: {
                             HStack(spacing: 12) {

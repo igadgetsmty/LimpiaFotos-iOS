@@ -28,6 +28,7 @@ struct LimpiaFotosApp: App {
                 .onChange(of: scenePhase) { newPhase in
                     switch newPhase {
                     case .background:
+                        VaultAuthManager.shared.lock()
                         analyzer.handleDidEnterBackground()
                     case .active:
                         analyzer.handleDidBecomeActive()
@@ -36,6 +37,20 @@ struct LimpiaFotosApp: App {
                     @unknown default:
                         break
                     }
+                }
+                .onOpenURL { url in
+                    guard url.pathExtension.lowercased() == VaultCryptoService.fileExtension else { return }
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    let inbox = FileManager.default.temporaryDirectory.appendingPathComponent("LimpiaFotosVaultInbox", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+                    let localCopy = inbox.appendingPathComponent(url.lastPathComponent)
+                    try? FileManager.default.removeItem(at: localCopy)
+                    if (try? FileManager.default.copyItem(at: url, to: localCopy)) != nil {
+                        analyzer.incomingVaultURL = localCopy
+                    } else {
+                        analyzer.incomingVaultURL = url
+                    }
+                    if accessed { url.stopAccessingSecurityScopedResource() }
                 }
         }
     }

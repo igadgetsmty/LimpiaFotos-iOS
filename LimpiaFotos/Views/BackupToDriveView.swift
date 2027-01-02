@@ -15,6 +15,23 @@ enum BackupExportDestination {
     case shareSheet
 }
 
+private enum BackupActiveSheet: Identifiable {
+    case exportToFiles([URL])
+    case shareSheet([URL])
+    case preview(MediaItem)
+
+    var id: String {
+        switch self {
+        case .exportToFiles(let urls):
+            return "files_\(urls.map(\.lastPathComponent).joined(separator: ","))"
+        case .shareSheet(let urls):
+            return "share_\(urls.map(\.lastPathComponent).joined(separator: ","))"
+        case .preview(let item):
+            return "preview_\(item.id)"
+        }
+    }
+}
+
 struct BackupToDriveView: View {
     @EnvironmentObject private var analyzer: PhotoAnalyzer
 
@@ -23,12 +40,11 @@ struct BackupToDriveView: View {
     @State private var isExporting: Bool = false
     @State private var exportProgress: Double = 0
     @State private var exportStatus: String = ""
-    @State private var exportedURLs: [URL] = []
     @State private var pendingConfirmIds: [String] = []
-    @State private var activeDestination: BackupExportDestination?
+    @State private var activeSheet: BackupActiveSheet?
     @State private var showPostBackupAlert: Bool = false
     @State private var backupErrorMessage: String?
-    @State private var previewItem: MediaItem?
+    @State private var stagingTempBytes: Int64 = 0
 
     private var filteredVideos: [MediaItem] {
         switch filter {
@@ -53,16 +69,16 @@ struct BackupToDriveView: View {
         DeviceStorageService.currentMetrics()
     }
 
-    /// Safe staging budget: at most 45% of free iPhone space (clamped 150 MB ... 1.5 GB)
+    /// Safe staging budget: up to 45% of real free iPhone space (clamped 120 MB ... 2 GB)
     private var safeBatchLimitBytes: Int64 {
         let free = deviceStorage.availableBytes
         guard free > 0 else { return 500_000_000 }
-        let fortyFivePct = Int64(Double(free) * 0.45)
-        return max(150_000_000, min(1_500_000_000, fortyFivePct))
+        let budget = Int64(Double(free) * 0.45)
+        return max(120_000_000, min(2_000_000_000, budget))
     }
 
-    private var exceedsSafeSpace: Bool {
-        deviceStorage.availableBytes > 0 && selectedBytes > Int64(Double(deviceStorage.availableBytes) * 0.60)
+    private var exceedsAvailableSpace: Bool {
+        deviceStorage.availableBytes > 0 && selectedBytes > Int64(Double(deviceStorage.availableBytes) * 0.85)
     }
 
     var body: some View {
@@ -73,9 +89,9 @@ struct BackupToDriveView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Respaldo a Google Drive")
+                                Text("Respaldo a Google Drive / Telegram")
                                     .font(.headline)
-                                Text("\(analyzer.backedUpVideosCount) de \(analyzer.heavyVideos.count) videos ya marcados en Drive (\(Formatters.bytes(analyzer.backedUpVideoBytes)))")
+                                Text("\(analyzer.backedUpVideosCount) de \(analyzer.heavyVideos.count) videos ya respaldados (\(Formatters.bytes(analyzer.backedUpVideoBytes)))")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -87,14 +103,14 @@ struct BackupToDriveView: View {
 
                         if deviceStorage.availableBytes > 0 {
                             Label(
-                                "Libre en iPhone: \(Formatters.bytes(deviceStorage.availableBytes)) · Lote recomendado: hasta \(Formatters.bytes(safeBatchLimitBytes))",
+                                "Libre en iPhone: \(Formatters.bytes(deviceStorage.availableBytes)) · Lote seguro: hasta \(Formatters.bytes(safeBatchLimitBytes))",
                                 systemImage: "iphone"
                             )
                             .font(.caption2.bold().monospacedDigit())
-                            .foregroundStyle(deviceStorage.usedFraction > 0.90 ? .orange : .secondary)
+                            .foregroundStyle(deviceStorage.usedFraction > 0.92 ? .orange : .secondary)
                         }
 
-                        Text("Exporta videos en calidad 100% original directo a tu carpeta de Google Drive (4 TB). Al terminar, puedes marcarlos como Drive ✓ y enviarlos a la Papelera para liberar tu iPhone e iCloud.")
+                        Text("Exporta videos en calidad 100% original directo a tu carpeta de Google Drive (4 TB) o compártelos a Telegram. Al terminar, podrás marcarlos como Drive ✓ y enviarlos a la Papelera.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -120,9 +136,28 @@ struct BackupToDriveView: View {
                             }
                         }
 
-                        if exceedsSafeSpace {
+                        if stagingTempBytes > 0 {
+                            HStack {
+                                Label(
+                                    "Temporales de respaldo: \(Formatters.bytes(stagingTempBytes))",
+                                    systemImage: "clock.arrow.circlepath"
+                                )
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Borrar temporales") {
+                                    Self.cleanupStagingDir()
+                                    stagingTempBytes = Self.currentStagingBytes()
+                                }
+                                .font(.caption2.bold())
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+
+                        if exceedsAvailableSpace {
                             Label(
-                                "El lote seleccionado (\(Formatters.bytes(selectedBytes))) supera el 60% del espacio libre actual. Respalda menos videos por tanda para evitar falta de espacio temporal.",
+                                "Seleccionaste \(Formatters.bytes(selectedBytes)), pero solo quedan \(Formatters.bytes(deviceStorage.availableBytes)) libres en el iPhone para preparar el archivo temporal. Selecciona menos videos por tanda (o libera primero 1 GB en Duplicados/Borrosas).",
                                 systemImage: "exclamationmark.triangle.fill"
                             )
                             .font(.caption2)
@@ -224,7 +259,7 @@ struct BackupToDriveView: View {
                             }
                             .onLongPressGesture(minimumDuration: 0.35) {
                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                previewItem = video
+                                activeSheet = .preview(video)
                             }
                         }
                     }
@@ -233,13 +268,15 @@ struct BackupToDriveView: View {
                 }
 
                 // Helpful tip for Google Drive in Files + Google Photos shortcut
-                Section("Google Drive y Google Fotos (4 TB Google One)") {
+                Section("Google Drive, Telegram y Google Fotos") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Si al elegir carpeta no ves \"Google Drive\", abre la app Archivos de iPhone → Explorar → botón ⋯ → Editar y activa Google Drive (solo se hace una vez).")
+                        Text("• Guardar en carpeta (Google Drive): en la app Archivos → Explorar → ⋯ → Editar activa \"Google Drive\" (solo 1 vez).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-
-                        Text("Para respaldo automático diario de toda tu fototeca en los mismos 4 TB, también puedes usar la app oficial de Google Fotos.")
+                        Text("• Botón Compartir (↑): envía directo a la app de Google Drive o a Telegram (Mensajes guardados).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("• ¿Quieres que nadie pueda ver tus videos en Drive o Telegram? Usa la \"Bóveda cifrada (AES-256)\" desde Resumen.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -249,7 +286,18 @@ struct BackupToDriveView: View {
                                     UIApplication.shared.open(url)
                                 }
                             } label: {
-                                Label("Abrir Drive", systemImage: "folder.fill")
+                                Label("Drive", systemImage: "folder.fill")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                if let url = URL(string: "tg://") {
+                                    UIApplication.shared.open(url)
+                                }
+                            } label: {
+                                Label("Telegram", systemImage: "paperplane.fill")
                                     .font(.caption.bold())
                             }
                             .buttonStyle(.bordered)
@@ -260,7 +308,7 @@ struct BackupToDriveView: View {
                                     UIApplication.shared.open(url)
                                 }
                             } label: {
-                                Label("Abrir Google Fotos", systemImage: "photo.on.rectangle.angled")
+                                Label("Fotos", systemImage: "photo.on.rectangle.angled")
                                     .font(.caption.bold())
                             }
                             .buttonStyle(.bordered)
@@ -287,7 +335,7 @@ struct BackupToDriveView: View {
                             Spacer()
                             Text(Formatters.bytes(selectedBytes))
                                 .font(.caption.bold().monospacedDigit())
-                                .foregroundStyle(.blue)
+                                .foregroundStyle(exceedsAvailableSpace ? .orange : .blue)
                         }
 
                         HStack(spacing: 10) {
@@ -305,10 +353,10 @@ struct BackupToDriveView: View {
                             Button {
                                 startExport(destination: .shareSheet)
                             } label: {
-                                Image(systemName: "square.and.arrow.up")
+                                Label("Compartir", systemImage: "square.and.arrow.up")
                                     .font(.subheadline.bold())
                                     .padding(.vertical, 6)
-                                    .padding(.horizontal, 6)
+                                    .padding(.horizontal, 4)
                             }
                             .buttonStyle(.bordered)
                         }
@@ -321,26 +369,25 @@ struct BackupToDriveView: View {
         }
         .navigationTitle("Respaldo a Drive")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: Binding(
-            get: { activeDestination == .filesFolder && !exportedURLs.isEmpty },
-            set: { if !$0 { finishExportSession(didComplete: false) } }
-        )) {
-            DocumentExportPicker(urls: exportedURLs) { didExport in
-                finishExportSession(didComplete: didExport)
+        .onAppear {
+            stagingTempBytes = Self.currentStagingBytes()
+        }
+        // SINGLE .sheet modifier so SwiftUI ALWAYS presents Files picker, Share sheet, or Preview reliably!
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .exportToFiles(let urls):
+                DocumentExportPicker(urls: urls) { didExport in
+                    finishExportSession(didComplete: didExport)
+                }
+            case .shareSheet(let urls):
+                ShareActivitySheet(urls: urls) { completed in
+                    finishExportSession(didComplete: completed)
+                }
+            case .preview(let item):
+                MediaPreviewSheet(item: item, defaultReason: "Respaldo Drive")
             }
         }
-        .sheet(isPresented: Binding(
-            get: { activeDestination == .shareSheet && !exportedURLs.isEmpty },
-            set: { if !$0 { finishExportSession(didComplete: false) } }
-        )) {
-            ShareActivitySheet(urls: exportedURLs) { completed in
-                finishExportSession(didComplete: completed)
-            }
-        }
-        .sheet(item: $previewItem) { item in
-            MediaPreviewSheet(item: item, defaultReason: "Respaldo Drive")
-        }
-        .alert("¿Se guardaron en tu Google Drive?", isPresented: $showPostBackupAlert) {
+        .alert("¿Se guardaron tus videos?", isPresented: $showPostBackupAlert) {
             let ids = pendingConfirmIds
             let totalBytes = ids.reduce(Int64(0)) { $0 + (analyzer.itemsById[$1]?.sizeBytes ?? 0) }
             Button("Marcar Drive ✓ y enviar a Papelera (\(Formatters.bytes(totalBytes)))", role: .destructive) {
@@ -359,10 +406,10 @@ struct BackupToDriveView: View {
                 pendingConfirmIds.removeAll()
             }
         } message: {
-            Text("Si confirmaste la subida en Google Drive, puedes marcar \(pendingConfirmIds.count) video(s) como respaldados y enviarlos a la Papelera segura para liberar espacio en tu iPhone.")
+            Text("Si confirmaste la subida en Google Drive o Telegram, puedes marcar \(pendingConfirmIds.count) video(s) como respaldados y enviarlos a la Papelera segura para liberar espacio en tu iPhone.")
         }
         .alert(
-            "Error al preparar videos",
+            "Aviso de respaldo",
             isPresented: Binding(
                 get: { backupErrorMessage != nil },
                 set: { if !$0 { backupErrorMessage = nil } }
@@ -372,42 +419,63 @@ struct BackupToDriveView: View {
         } message: {
             Text(backupErrorMessage ?? "")
         }
-        .onDisappear {
-            Self.cleanupStagingDir()
-        }
     }
 
     private func selectSafeBatch() {
+        // Clear any leftover temp staging first so free space is accurate
+        Self.cleanupStagingDir()
+        stagingTempBytes = 0
+
+        let free = deviceStorage.availableBytes
         let budget = safeBatchLimitBytes
+        let singleMax = free > 0 ? Int64(Double(free) * 0.72) : 1_500_000_000
+
         var picked = Set<String>()
         var running: Int64 = 0
+
+        // Iterate heaviest first, SKIPPING (not breaking!) videos that are individually larger than free space
         for video in analyzer.heavyVideos where !analyzer.backedUpIds.contains(video.id) {
             if video.sizeBytes <= 0 { continue }
+            if video.sizeBytes > singleMax { continue }
+
             if picked.isEmpty && video.sizeBytes > budget {
-                // Always allow picking at least 1 heavy video if user has enough room
-                if deviceStorage.availableBytes == 0 || video.sizeBytes < Int64(Double(deviceStorage.availableBytes) * 0.75) {
-                    picked.insert(video.id)
-                }
+                // Allow a single large video that still fits under 72% of free space
+                picked.insert(video.id)
+                running += video.sizeBytes
                 break
             }
             if running + video.sizeBytes <= budget {
                 picked.insert(video.id)
                 running += video.sizeBytes
             }
-            if picked.count >= 12 { break }
+            if picked.count >= 8 { break }
         }
-        selectedIds = picked
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        if picked.isEmpty {
+            backupErrorMessage = "No hay videos sin respaldar que quepan en el espacio libre temporal actual (\(Formatters.bytes(free))). Libera primero algo de espacio en Duplicados/Borrosas o vacía \"Eliminados\" en Apple Fotos."
+        } else {
+            selectedIds = picked
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
     }
 
     private func startExport(destination: BackupExportDestination) {
         let targets = selectedVideos
         guard !targets.isEmpty, !isExporting else { return }
 
+        // Clean previous staging BEFORE checking free space & writing new batch
+        Self.cleanupStagingDir()
+        stagingTempBytes = 0
+
+        let freeNow = DeviceStorageService.currentMetrics().availableBytes
+        if freeNow > 0 && selectedBytes > Int64(Double(freeNow) * 0.90) {
+            backupErrorMessage = "Los \(targets.count) videos pesan \(Formatters.bytes(selectedBytes)) y solo quedan \(Formatters.bytes(freeNow)) libres en el iPhone para preparar el archivo temporal. Selecciona 1 o 2 videos más pequeños primero, o libera espacio en Papelera → Eliminados."
+            return
+        }
+
         isExporting = true
         exportProgress = 0.02
         exportStatus = "Preparando \(targets.count) video(s) en calidad original..."
-        Self.cleanupStagingDir()
 
         Task {
             let stagingDir = Self.stagingDirectoryURL()
@@ -419,9 +487,20 @@ struct BackupToDriveView: View {
 
             for (idx, item) in targets.enumerated() {
                 exportStatus = "Exportando \(idx + 1)/\(targets.count): \(item.filename)..."
-                exportProgress = Double(idx) / Double(targets.count)
+                let baseFrac = Double(idx) / Double(targets.count)
+                let stepFrac = 1.0 / Double(targets.count)
+                exportProgress = max(0.02, baseFrac)
+
                 do {
-                    let fileURL = try await Self.writeOriginalVideo(for: item, into: stagingDir, index: idx)
+                    let fileURL = try await Self.writeOriginalVideo(
+                        for: item,
+                        into: stagingDir,
+                        index: idx
+                    ) { pct in
+                        Task { @MainActor in
+                            exportProgress = min(0.99, baseFrac + pct * stepFrac)
+                        }
+                    }
                     urls.append(fileURL)
                     exportedIds.append(item.id)
                 } catch {
@@ -429,25 +508,33 @@ struct BackupToDriveView: View {
                         firstError = error.localizedDescription
                     }
                 }
-                exportProgress = Double(idx + 1) / Double(targets.count)
             }
 
             isExporting = false
+            stagingTempBytes = Self.currentStagingBytes()
+
             if urls.isEmpty {
                 Self.cleanupStagingDir()
+                stagingTempBytes = 0
                 backupErrorMessage = firstError ?? "No se pudieron preparar los videos. Verifica que tengas espacio temporal libre o Wi-Fi si están en iCloud."
             } else {
-                exportedURLs = urls
                 pendingConfirmIds = exportedIds
-                activeDestination = destination
+                switch destination {
+                case .filesFolder:
+                    activeSheet = .exportToFiles(urls)
+                case .shareSheet:
+                    activeSheet = .shareSheet(urls)
+                }
             }
         }
     }
 
     private func finishExportSession(didComplete: Bool) {
-        activeDestination = nil
-        exportedURLs.removeAll()
-        Self.cleanupStagingDir()
+        activeSheet = nil
+        // NOTE: Do NOT delete stagingDir immediately here! Google Drive & Telegram
+        // extensions may still be copying/uploading the file asynchronously right after the sheet closes.
+        // Temp files are cleaned automatically before the next export or via "Borrar temporales".
+        stagingTempBytes = Self.currentStagingBytes()
         if didComplete && !pendingConfirmIds.isEmpty {
             showPostBackupAlert = true
         } else if !didComplete {
@@ -455,16 +542,37 @@ struct BackupToDriveView: View {
         }
     }
 
-    private static func stagingDirectoryURL() -> URL {
+    static func stagingDirectoryURL() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("LimpiaFotosDriveBackup", isDirectory: true)
     }
 
-    private static func cleanupStagingDir() {
+    static func cleanupStagingDir() {
         let dir = stagingDirectoryURL()
         try? FileManager.default.removeItem(at: dir)
     }
 
-    private static func writeOriginalVideo(for item: MediaItem, into dir: URL, index: Int) async throws -> URL {
+    static func currentStagingBytes() -> Int64 {
+        let fm = FileManager.default
+        let dir = stagingDirectoryURL()
+        guard let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            if let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               vals.isRegularFile == true {
+                total += Int64(vals.fileSize ?? 0)
+            }
+        }
+        return total
+    }
+
+    private static func writeOriginalVideo(
+        for item: MediaItem,
+        into dir: URL,
+        index: Int,
+        onProgress: @escaping (Double) -> Void
+    ) async throws -> URL {
         let resources = PHAssetResource.assetResources(for: item.asset)
         guard let resource = resources.first(where: { $0.type == .fullSizeVideo || $0.type == .video }) ?? resources.first else {
             throw NSError(domain: "LimpiaFotos", code: 1, userInfo: [NSLocalizedDescriptionKey: "No se encontró el archivo original del video."])
@@ -480,6 +588,9 @@ struct BackupToDriveView: View {
 
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
+        options.progressHandler = { progress in
+            onProgress(progress)
+        }
 
         return try await withCheckedThrowingContinuation { continuation in
             PHAssetResourceManager.default().writeData(for: resource, toFile: destURL, options: options) { error in
@@ -533,7 +644,7 @@ struct DocumentExportPicker: UIViewControllerRepresentable {
     }
 }
 
-/// Native iOS Share Sheet (lets user pick the Google Drive app icon directly).
+/// Native iOS Share Sheet (lets user pick the Google Drive or Telegram app icon directly).
 struct ShareActivitySheet: UIViewControllerRepresentable {
     let urls: [URL]
     let onComplete: (Bool) -> Void

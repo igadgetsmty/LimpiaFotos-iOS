@@ -26,6 +26,43 @@
 	<string>LimpiaFotos analiza tus fotos y videos 100% en tu iPhone para detectar duplicados, ráfagas similares, videos pesados, fotos borrosas y capturas, y permitirte eliminarlas de forma segura.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Necesario para administrar los elementos seleccionados en tu fototeca.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Usa Face ID para desbloquear tu Bóveda cifrada de fotos, videos y documentos privados.</string>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Archivo Bóveda LimpiaFotos</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.limpiafotos.vault</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Archivo Cifrado LimpiaFotos</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.limpiafotos.vault</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>lfvault</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
