@@ -11,21 +11,16 @@ enum BackupVideoFilter: String, CaseIterable, Identifiable {
 }
 
 enum BackupExportDestination {
-    case filesFolder
+    case directLinkedDrive
     case shareSheet
+    case filesFolder
 }
 
 private enum BackupActiveSheet: Identifiable {
-    case exportToFiles([URL])
-    case shareSheet([URL])
     case preview(MediaItem)
 
     var id: String {
         switch self {
-        case .exportToFiles(let urls):
-            return "files_\(urls.map(\.lastPathComponent).joined(separator: ","))"
-        case .shareSheet(let urls):
-            return "share_\(urls.map(\.lastPathComponent).joined(separator: ","))"
         case .preview(let item):
             return "preview_\(item.id)"
         }
@@ -34,6 +29,7 @@ private enum BackupActiveSheet: Identifiable {
 
 struct BackupToDriveView: View {
     @EnvironmentObject private var analyzer: PhotoAnalyzer
+    @ObservedObject private var vaultStore = VaultLibraryStore.shared
 
     @State private var filter: BackupVideoFilter = .unbacked
     @State private var selectedIds: Set<String> = []
@@ -44,6 +40,7 @@ struct BackupToDriveView: View {
     @State private var activeSheet: BackupActiveSheet?
     @State private var showPostBackupAlert: Bool = false
     @State private var backupErrorMessage: String?
+    @State private var backupSuccessMessage: String?
     @State private var stagingTempBytes: Int64 = 0
 
     private var filteredVideos: [MediaItem] {
@@ -110,9 +107,41 @@ struct BackupToDriveView: View {
                             .foregroundStyle(deviceStorage.usedFraction > 0.92 ? .orange : .secondary)
                         }
 
-                        Text("Exporta videos en calidad 100% original directo a tu carpeta de Google Drive (4 TB) o compártelos a Telegram. Al terminar, podrás marcarlos como Drive ✓ y enviarlos a la Papelera.")
+                        Text("Envía videos en calidad 100% original directo a tu carpeta vinculada de Google Drive (5 TB) o usando la app de Drive / Telegram.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+
+                        // Linked Google Drive folder quick bar (ZERO API)
+                        HStack(spacing: 8) {
+                            Image(systemName: vaultStore.hasLinkedDriveFolder ? "checkmark.circle.fill" : "folder.badge.questionmark")
+                                .foregroundStyle(vaultStore.hasLinkedDriveFolder ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(vaultStore.linkedDriveFolderName != nil
+                                     ? "Carpeta Drive: \(vaultStore.linkedDriveFolderName!)"
+                                     : "Sin carpeta de Drive vinculada")
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
+                                Text(vaultStore.hasLinkedDriveFolder
+                                     ? "Lista para copia directa sin ventanas extra"
+                                     : "Vincúlala 1 vez para copiar directo a Drive")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(vaultStore.hasLinkedDriveFolder ? "Cambiar" : "Vincular") {
+                                NativeSystemPresenter.shared.presentFolderPicker { url in
+                                    if let url {
+                                        vaultStore.linkDriveFolder(url: url)
+                                    }
+                                }
+                            }
+                            .font(.caption2.bold())
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(8)
+                        .background(Color(.tertiarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
 
                         HStack(spacing: 8) {
                             Button {
@@ -338,27 +367,52 @@ struct BackupToDriveView: View {
                                 .foregroundStyle(exceedsAvailableSpace ? .orange : .blue)
                         }
 
-                        HStack(spacing: 10) {
-                            Button {
-                                startExport(destination: .shareSheet)
-                            } label: {
-                                Label("Subir con Drive / Telegram", systemImage: "square.and.arrow.up")
-                                    .font(.subheadline.bold())
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.blue)
+                        if vaultStore.hasLinkedDriveFolder {
+                            HStack(spacing: 8) {
+                                Button {
+                                    startExport(destination: .directLinkedDrive)
+                                } label: {
+                                    Label("Copiar directo a Drive", systemImage: "externaldrive.badge.icloud")
+                                        .font(.subheadline.bold())
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 6)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.blue)
 
-                            Button {
-                                startExport(destination: .filesFolder)
-                            } label: {
-                                Label("Archivos", systemImage: "folder.badge.plus")
-                                    .font(.subheadline.bold())
-                                    .padding(.vertical, 6)
-                                    .padding(.horizontal, 4)
+                                Button {
+                                    startExport(destination: .shareSheet)
+                                } label: {
+                                    Label("App / TG", systemImage: "square.and.arrow.up")
+                                        .font(.subheadline.bold())
+                                        .padding(.vertical, 6)
+                                        .padding(.horizontal, 4)
+                                }
+                                .buttonStyle(.bordered)
                             }
-                            .buttonStyle(.bordered)
+                        } else {
+                            HStack(spacing: 10) {
+                                Button {
+                                    startExport(destination: .shareSheet)
+                                } label: {
+                                    Label("Subir con app Drive / TG", systemImage: "square.and.arrow.up")
+                                        .font(.subheadline.bold())
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 6)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.blue)
+
+                                Button {
+                                    startExport(destination: .filesFolder)
+                                } label: {
+                                    Label("Archivos", systemImage: "folder.badge.plus")
+                                        .font(.subheadline.bold())
+                                        .padding(.vertical, 6)
+                                        .padding(.horizontal, 4)
+                                }
+                                .buttonStyle(.bordered)
+                            }
                         }
                     }
                 }
@@ -372,17 +426,8 @@ struct BackupToDriveView: View {
         .onAppear {
             stagingTempBytes = Self.currentStagingBytes()
         }
-        // SINGLE .sheet modifier so SwiftUI ALWAYS presents Files picker, Share sheet, or Preview reliably!
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
-            case .exportToFiles(let urls):
-                DocumentExportPicker(urls: urls) { didExport in
-                    finishExportSession(didComplete: didExport)
-                }
-            case .shareSheet(let urls):
-                ShareActivitySheet(urls: urls) { completed in
-                    finishExportSession(didComplete: completed)
-                }
             case .preview(let item):
                 MediaPreviewSheet(item: item, defaultReason: "Respaldo Drive")
             }
@@ -406,7 +451,7 @@ struct BackupToDriveView: View {
                 pendingConfirmIds.removeAll()
             }
         } message: {
-            Text("Si confirmaste la subida en Google Drive o Telegram, puedes marcar \(pendingConfirmIds.count) video(s) como respaldados y enviarlos a la Papelera segura para liberar espacio en tu iPhone.")
+            Text(backupSuccessMessage ?? "Si confirmaste la subida en Google Drive o Telegram, puedes marcar \(pendingConfirmIds.count) video(s) como respaldados y enviarlos a la Papelera segura para liberar espacio en tu iPhone.")
         }
         .alert(
             "Aviso de respaldo",
@@ -466,6 +511,7 @@ struct BackupToDriveView: View {
         // Clean previous staging BEFORE checking free space & writing new batch
         Self.cleanupStagingDir()
         stagingTempBytes = 0
+        backupSuccessMessage = nil
 
         let freeNow = DeviceStorageService.currentMetrics().availableBytes
         if freeNow > 0 && selectedBytes > Int64(Double(freeNow) * 0.90) {
@@ -501,6 +547,24 @@ struct BackupToDriveView: View {
                             exportProgress = min(0.99, baseFrac + pct * stepFrac)
                         }
                     }
+
+                    // Ensure Share Extensions & FileProvider can read cleanly
+                    try? FileManager.default.setAttributes(
+                        [.protectionKey: FileProtectionType.none],
+                        ofItemAtPath: fileURL.path
+                    )
+
+                    if destination == .directLinkedDrive {
+                        exportStatus = "Copiando a Drive (\(idx + 1)/\(targets.count)): \(item.filename)..."
+                        _ = try await vaultStore.copyFileToLinkedDrive(
+                            sourceURL: fileURL,
+                            subfolderName: "Videos Respaldo",
+                            preferredFilename: fileURL.lastPathComponent
+                        )
+                        // Already copied into Google Drive FileProvider container -> free local staging right away
+                        try? FileManager.default.removeItem(at: fileURL)
+                    }
+
                     urls.append(fileURL)
                     exportedIds.append(item.id)
                 } catch {
@@ -513,27 +577,33 @@ struct BackupToDriveView: View {
             isExporting = false
             stagingTempBytes = Self.currentStagingBytes()
 
-            if urls.isEmpty {
+            if exportedIds.isEmpty {
                 Self.cleanupStagingDir()
                 stagingTempBytes = 0
-                backupErrorMessage = firstError ?? "No se pudieron preparar los videos. Verifica que tengas espacio temporal libre o Wi-Fi si están en iCloud."
+                backupErrorMessage = firstError ?? "No se pudieron preparar los videos. Verifica espacio temporal libre o Wi-Fi si están en iCloud."
             } else {
                 pendingConfirmIds = exportedIds
                 switch destination {
+                case .directLinkedDrive:
+                    let folderLabel = vaultStore.linkedDriveFolderName ?? "Google Drive"
+                    backupSuccessMessage = "Se copiaron \(exportedIds.count) video(s) directamente a tu carpeta \"\(folderLabel)/Videos Respaldo\" en Google Drive. Drive sincronizará la subida en segundo plano.\n\n¿Deseas marcarlos como Drive ✓ y enviarlos a la Papelera?"
+                    showPostBackupAlert = true
                 case .filesFolder:
-                    activeSheet = .exportToFiles(urls)
+                    NativeSystemPresenter.shared.presentDocumentExportPicker(urls: urls) { didExport in
+                        finishExportSession(didComplete: didExport)
+                    }
                 case .shareSheet:
-                    activeSheet = .shareSheet(urls)
+                    NativeSystemPresenter.shared.presentShareSheet(urls: urls) { completed in
+                        finishExportSession(didComplete: completed)
+                    }
                 }
             }
         }
     }
 
     private func finishExportSession(didComplete: Bool) {
-        activeSheet = nil
         // NOTE: Do NOT delete stagingDir immediately here! Google Drive & Telegram
-        // extensions may still be copying/uploading the file asynchronously right after the sheet closes.
-        // Temp files are cleaned automatically before the next export or via "Borrar temporales".
+        // extensions may still be copying/uploading asynchronously right after the sheet closes.
         stagingTempBytes = Self.currentStagingBytes()
         if didComplete && !pendingConfirmIds.isEmpty {
             showPostBackupAlert = true
@@ -542,8 +612,12 @@ struct BackupToDriveView: View {
         }
     }
 
+    /// Uses Caches (not tmp/) with FileProtectionType.none so iOS Share Extensions (Google Drive / Telegram)
+    /// can always read exported videos cleanly.
     static func stagingDirectoryURL() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("LimpiaFotosDriveBackup", isDirectory: true)
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("LimpiaFotosDriveBackup", isDirectory: true)
     }
 
     static func cleanupStagingDir() {

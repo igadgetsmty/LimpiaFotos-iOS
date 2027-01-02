@@ -51,6 +51,7 @@ final class VaultLibraryStore: ObservableObject {
 
     private static let driveBookmarkKey = "limpiafotos_vault_drive_bookmark_v1"
     private static let driveFolderNameKey = "limpiafotos_vault_drive_name_v1"
+    private static let autoSyncDriveKey = "limpiafotos_vault_autosync_drive_v1"
     private static let telegramTitleKey = "limpiafotos_vault_tg_title_v1"
     private static let telegramURLKey = "limpiafotos_vault_tg_url_v1"
 
@@ -62,9 +63,25 @@ final class VaultLibraryStore: ObservableObject {
     @Published var linkedDriveRootURL: URL?
     @Published var isLoadingDriveFolder: Bool = false
     @Published var driveFolderError: String?
+    @Published var lastDriveSyncError: String?
+
+    @Published var autoSyncToDrive: Bool = {
+        if UserDefaults.standard.object(forKey: "limpiafotos_vault_autosync_drive_v1") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "limpiafotos_vault_autosync_drive_v1")
+    }() {
+        didSet {
+            UserDefaults.standard.set(autoSyncToDrive, forKey: Self.autoSyncDriveKey)
+        }
+    }
 
     @Published var linkedTelegramTitle: String = UserDefaults.standard.string(forKey: "limpiafotos_vault_tg_title_v1") ?? ""
     @Published var linkedTelegramURL: String = UserDefaults.standard.string(forKey: "limpiafotos_vault_tg_url_v1") ?? ""
+
+    var hasLinkedDriveFolder: Bool {
+        linkedDriveFolderName != nil && UserDefaults.standard.data(forKey: Self.driveBookmarkKey) != nil
+    }
 
     private var sessionKey: SymmetricKey?
     private var ramThumbCache: [UUID: UIImage] = [:]
@@ -181,6 +198,7 @@ final class VaultLibraryStore: ObservableObject {
         item: MediaItem,
         folderId: UUID,
         password: String,
+        syncToDrive: Bool? = nil,
         onProgress: @escaping (Double) -> Void
     ) async throws -> VaultEntry {
         // 1. Encrypt asset to standalone .lfvault in staging, then move into permanent Vault/Files
@@ -209,6 +227,25 @@ final class VaultLibraryStore: ObservableObject {
             }
         }
 
+        // 3. Auto-sync encrypted .lfvault directly into the user's linked Google Drive folder
+        var syncedToDrive = false
+        let shouldSync = syncToDrive ?? autoSyncToDrive
+        if shouldSync && hasLinkedDriveFolder {
+            let folderName = folders.first(where: { $0.id == folderId })?.name
+            let cleanName = Self.cleanVaultExportFilename(originalFilename: item.filename)
+            do {
+                _ = try await copyFileToLinkedDrive(
+                    sourceURL: finalURL,
+                    subfolderName: folderName,
+                    preferredFilename: cleanName
+                )
+                syncedToDrive = true
+                lastDriveSyncError = nil
+            } catch {
+                lastDriveSyncError = error.localizedDescription
+            }
+        }
+
         let entry = VaultEntry(
             id: entryId,
             folderId: folderId,
@@ -218,7 +255,7 @@ final class VaultLibraryStore: ObservableObject {
             createdAt: Date(),
             vaultFilename: finalFilename,
             thumbFilename: thumbFilename,
-            backedUpToCloud: false
+            backedUpToCloud: syncedToDrive
         )
         entries.insert(entry, at: 0)
         saveIndex()
@@ -229,6 +266,7 @@ final class VaultLibraryStore: ObservableObject {
         sourceURL: URL,
         folderId: UUID,
         password: String,
+        syncToDrive: Bool? = nil,
         onProgress: @escaping (Double) -> Void
     ) async throws -> VaultEntry {
         let accessed = sourceURL.startAccessingSecurityScopedResource()
@@ -274,6 +312,24 @@ final class VaultLibraryStore: ObservableObject {
             }
         }
 
+        var syncedToDrive = false
+        let shouldSync = syncToDrive ?? autoSyncToDrive
+        if shouldSync && hasLinkedDriveFolder {
+            let folderName = folders.first(where: { $0.id == folderId })?.name
+            let cleanName = Self.cleanVaultExportFilename(originalFilename: origName)
+            do {
+                _ = try await copyFileToLinkedDrive(
+                    sourceURL: finalURL,
+                    subfolderName: folderName,
+                    preferredFilename: cleanName
+                )
+                syncedToDrive = true
+                lastDriveSyncError = nil
+            } catch {
+                lastDriveSyncError = error.localizedDescription
+            }
+        }
+
         let entry = VaultEntry(
             id: entryId,
             folderId: folderId,
@@ -283,7 +339,7 @@ final class VaultLibraryStore: ObservableObject {
             createdAt: Date(),
             vaultFilename: finalFilename,
             thumbFilename: thumbFilename,
-            backedUpToCloud: false
+            backedUpToCloud: syncedToDrive
         )
         entries.insert(entry, at: 0)
         saveIndex()
@@ -385,7 +441,15 @@ final class VaultLibraryStore: ObservableObject {
         return img
     }
 
-    // MARK: - Linked Google Drive Folder (via iOS Files security-scoped bookmark, ZERO API!)
+    // MARK: - Linked Google Drive Folder (via iOS Files security-scoped bookmark + NSFileCoordinator, ZERO API!)
+
+    static func cleanVaultExportFilename(originalFilename: String) -> String {
+        let base = URL(fileURLWithPath: originalFilename).deletingPathExtension().lastPathComponent
+        let sanitized = base.isEmpty ? "Archivo" : base
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        return "\(sanitized).\(VaultCryptoService.fileExtension)"
+    }
 
     func linkDriveFolder(url: URL) {
         let accessed = url.startAccessingSecurityScopedResource()
@@ -396,6 +460,7 @@ final class VaultLibraryStore: ObservableObject {
             UserDefaults.standard.set(url.lastPathComponent, forKey: Self.driveFolderNameKey)
             linkedDriveFolderName = url.lastPathComponent
             driveFolderError = nil
+            lastDriveSyncError = nil
             refreshLinkedDriveFolder(at: nil)
         } catch {
             driveFolderError = "No se pudo vincular la carpeta: \(error.localizedDescription)"
@@ -411,10 +476,47 @@ final class VaultLibraryStore: ObservableObject {
         linkedDriveCurrentURL = nil
         linkedDriveRootURL = nil
         driveFolderError = nil
+        lastDriveSyncError = nil
+    }
+
+    /// Resolves and activates security-scoped access to the user's linked Google Drive folder.
+    func resolveLinkedDriveRoot() throws -> URL {
+        guard let bookmark = UserDefaults.standard.data(forKey: Self.driveBookmarkKey) else {
+            throw NSError(
+                domain: "LimpiaFotos",
+                code: 404,
+                userInfo: [NSLocalizedDescriptionKey: "No hay ninguna carpeta de Google Drive vinculada."]
+            )
+        }
+
+        var isStale = false
+        let resolvedRoot = try URL(
+            resolvingBookmarkData: bookmark,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
+
+        if activeSecurityScopedRoot != resolvedRoot {
+            stopSecurityScopedAccess()
+            if resolvedRoot.startAccessingSecurityScopedResource() {
+                activeSecurityScopedRoot = resolvedRoot
+            }
+        }
+
+        if isStale, let fresh = try? resolvedRoot.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            UserDefaults.standard.set(fresh, forKey: Self.driveBookmarkKey)
+        }
+
+        linkedDriveRootURL = resolvedRoot
+        if linkedDriveCurrentURL == nil {
+            linkedDriveCurrentURL = resolvedRoot
+        }
+        return resolvedRoot
     }
 
     func refreshLinkedDriveFolder(at targetSubfolder: URL?) {
-        guard let bookmark = UserDefaults.standard.data(forKey: Self.driveBookmarkKey) else {
+        guard UserDefaults.standard.data(forKey: Self.driveBookmarkKey) != nil else {
             linkedDriveItems = []
             linkedDriveCurrentURL = nil
             linkedDriveRootURL = nil
@@ -424,60 +526,57 @@ final class VaultLibraryStore: ObservableObject {
         isLoadingDriveFolder = true
         driveFolderError = nil
 
-        var isStale = false
-        guard let resolvedRoot = try? URL(
-            resolvingBookmarkData: bookmark,
-            options: [],
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale
-        ) else {
+        let resolvedRoot: URL
+        do {
+            resolvedRoot = try resolveLinkedDriveRoot()
+        } catch {
             isLoadingDriveFolder = false
             driveFolderError = "Vuelve a vincular tu carpeta de Google Drive (el permiso expiró)."
             return
         }
 
-        if activeSecurityScopedRoot != resolvedRoot {
-            stopSecurityScopedAccess()
-            if resolvedRoot.startAccessingSecurityScopedResource() {
-                activeSecurityScopedRoot = resolvedRoot
-            }
-        }
-
-        linkedDriveRootURL = resolvedRoot
         let dirToList = targetSubfolder ?? resolvedRoot
         linkedDriveCurrentURL = dirToList
 
         Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
             var built: [LinkedDriveItem] = []
             var listError: String?
-            do {
-                let children = try fm.contentsOfDirectory(
-                    at: dirToList,
-                    includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
-                    options: [.skipsHiddenFiles]
-                )
-                for url in children {
-                    let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
-                    let isDir = vals?.isDirectory ?? false
-                    let sz = Int64(vals?.fileSize ?? 0)
-                    let mod = vals?.contentModificationDate
-                    // Show folders and `.lfvault` files (or any media/docs in that private folder)
-                    built.append(LinkedDriveItem(
-                        id: url.path,
-                        url: url,
-                        name: url.lastPathComponent,
-                        isFolder: isDir,
-                        sizeBytes: sz,
-                        modifiedAt: mod
-                    ))
+
+            var coordError: NSError?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: dirToList, options: [], error: &coordError) { readableDir in
+                let fm = FileManager.default
+                do {
+                    let children = try fm.contentsOfDirectory(
+                        at: readableDir,
+                        includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
+                        options: [.skipsHiddenFiles]
+                    )
+                    for url in children {
+                        let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
+                        let isDir = vals?.isDirectory ?? false
+                        let sz = Int64(vals?.fileSize ?? 0)
+                        let mod = vals?.contentModificationDate
+                        built.append(LinkedDriveItem(
+                            id: url.path,
+                            url: url,
+                            name: url.lastPathComponent,
+                            isFolder: isDir,
+                            sizeBytes: sz,
+                            modifiedAt: mod
+                        ))
+                    }
+                    built.sort { a, b in
+                        if a.isFolder != b.isFolder { return a.isFolder }
+                        return (a.modifiedAt ?? .distantPast) > (b.modifiedAt ?? .distantPast)
+                    }
+                } catch {
+                    listError = "No se pudo leer la carpeta de Drive: \(error.localizedDescription)"
                 }
-                built.sort { a, b in
-                    if a.isFolder != b.isFolder { return a.isFolder }
-                    return (a.modifiedAt ?? .distantPast) > (b.modifiedAt ?? .distantPast)
-                }
-            } catch {
-                listError = "No se pudo leer la carpeta de Drive: \(error.localizedDescription)"
+            }
+
+            if let coordError, listError == nil {
+                listError = "No se pudo coordinar lectura con Drive: \(coordError.localizedDescription)"
             }
 
             await MainActor.run {
@@ -490,16 +589,157 @@ final class VaultLibraryStore: ObservableObject {
 
     func createSubfolderInLinkedDrive(named name: String) -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
         guard !trimmed.isEmpty, let dir = linkedDriveCurrentURL ?? linkedDriveRootURL else { return false }
         let newDir = dir.appendingPathComponent(trimmed, isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: newDir, withIntermediateDirectories: true)
-            refreshLinkedDriveFolder(at: dir)
-            return true
-        } catch {
-            driveFolderError = "No se pudo crear la carpeta en Drive: \(error.localizedDescription)"
+        var coordError: NSError?
+        var createError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: newDir, options: [], error: &coordError) { targetURL in
+            do {
+                try FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: true)
+            } catch {
+                createError = error
+            }
+        }
+        if let err = createError ?? coordError {
+            driveFolderError = "No se pudo crear la carpeta en Drive: \(err.localizedDescription)"
             return false
         }
+        refreshLinkedDriveFolder(at: dir)
+        return true
+    }
+
+    /// Copies ANY local file (e.g. `.lfvault` or `.MOV`) directly into the user's linked Google Drive folder
+    /// using `NSFileCoordinator` so Google Drive's iOS FileProvider triggers an automatic cloud upload.
+    func copyFileToLinkedDrive(
+        sourceURL: URL,
+        subfolderName: String? = nil,
+        preferredFilename: String? = nil,
+        explicitTargetDir: URL? = nil
+    ) async throws -> URL {
+        let root = try resolveLinkedDriveRoot()
+        let baseDir: URL
+        if let explicitTargetDir {
+            baseDir = explicitTargetDir
+        } else if let sub = subfolderName?.trimmingCharacters(in: .whitespacesAndNewlines), !sub.isEmpty {
+            let safeSub = sub.replacingOccurrences(of: "/", with: "-")
+            baseDir = root.appendingPathComponent(safeSub, isDirectory: true)
+        } else {
+            baseDir = root
+        }
+
+        let targetName = (preferredFilename?.isEmpty == false ? preferredFilename! : sourceURL.lastPathComponent)
+            .replacingOccurrences(of: "/", with: "_")
+
+        let copiedURL: URL = try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+
+            // 1. Ensure destination subfolder exists via NSFileCoordinator
+            if baseDir != root {
+                var dirCoordErr: NSError?
+                var dirCreateErr: Error?
+                coordinator.coordinate(writingItemAt: baseDir, options: [], error: &dirCoordErr) { coordDir in
+                    if !fm.fileExists(atPath: coordDir.path) {
+                        do {
+                            try fm.createDirectory(at: coordDir, withIntermediateDirectories: true)
+                        } catch {
+                            dirCreateErr = error
+                        }
+                    }
+                }
+                if let err = dirCreateErr ?? dirCoordErr {
+                    throw NSError(
+                        domain: "LimpiaFotos",
+                        code: 501,
+                        userInfo: [NSLocalizedDescriptionKey: "No se pudo crear la subcarpeta en Drive: \(err.localizedDescription)"]
+                    )
+                }
+            }
+
+            // 2. Choose non-colliding filename
+            var destURL = baseDir.appendingPathComponent(targetName)
+            if fm.fileExists(atPath: destURL.path) {
+                let stem = destURL.deletingPathExtension().lastPathComponent
+                let ext = destURL.pathExtension
+                let suffix = String(Int(Date().timeIntervalSince1970) % 100_000)
+                destURL = baseDir.appendingPathComponent(ext.isEmpty ? "\(stem)_\(suffix)" : "\(stem)_\(suffix).\(ext)")
+            }
+
+            // 3. Coordinated write so Google Drive FileProvider uploads the file to the cloud!
+            var writeCoordErr: NSError?
+            var writeErr: Error?
+            coordinator.coordinate(writingItemAt: destURL, options: .forReplacing, error: &writeCoordErr) { writableURL in
+                do {
+                    if fm.fileExists(atPath: writableURL.path) {
+                        try fm.removeItem(at: writableURL)
+                    }
+                    try fm.copyItem(at: sourceURL, to: writableURL)
+                } catch {
+                    writeErr = error
+                }
+            }
+
+            if let err = writeErr ?? writeCoordErr {
+                throw NSError(
+                    domain: "LimpiaFotos",
+                    code: 502,
+                    userInfo: [NSLocalizedDescriptionKey: "Google Drive rechazó la escritura directa (\(err.localizedDescription)). Usa \"Subir con app Drive\"."]
+                )
+            }
+
+            return destURL
+        }.value
+
+        // Refresh linked Drive view if we're browsing it
+        if linkedDriveCurrentURL != nil {
+            refreshLinkedDriveFolder(at: linkedDriveCurrentURL)
+        }
+        return copiedURL
+    }
+
+    /// Pushes all not-yet-backed-up encrypted entries inside a Vault folder into `<LinkedDrive>/<FolderName>/`.
+    func syncFolderToLinkedDrive(
+        folderId: UUID,
+        onProgress: @escaping (Double, String) -> Void
+    ) async -> (synced: Int, failed: Int, lastError: String?) {
+        let pending = entries(in: folderId).filter { !$0.backedUpToCloud }
+        guard !pending.isEmpty else { return (0, 0, nil) }
+
+        let folderName = folders.first(where: { $0.id == folderId })?.name
+        var synced = 0
+        var failed = 0
+        var lastErr: String?
+        var syncedIds: [UUID] = []
+
+        for (idx, entry) in pending.enumerated() {
+            onProgress(
+                Double(idx) / Double(pending.count),
+                "Subiendo a Drive (\(idx + 1)/\(pending.count)): \(entry.originalFilename)..."
+            )
+            let localFile = fileURL(for: entry)
+            let cleanName = Self.cleanVaultExportFilename(originalFilename: entry.originalFilename)
+            do {
+                _ = try await copyFileToLinkedDrive(
+                    sourceURL: localFile,
+                    subfolderName: folderName,
+                    preferredFilename: cleanName
+                )
+                synced += 1
+                syncedIds.append(entry.id)
+            } catch {
+                failed += 1
+                lastErr = error.localizedDescription
+            }
+        }
+
+        if !syncedIds.isEmpty {
+            markEntriesBackedUp(syncedIds)
+        }
+        lastDriveSyncError = lastErr
+        onProgress(1.0, synced > 0 ? "Listo: \(synced) enviado(s) a Drive" : "No se pudo subir")
+        return (synced, failed, lastErr)
     }
 
     private func stopSecurityScopedAccess() {

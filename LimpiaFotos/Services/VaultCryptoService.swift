@@ -55,7 +55,9 @@ enum VaultCryptoService {
     // MARK: - Staging & Decrypted Directories
 
     static var encryptedStagingDir: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("LimpiaFotosVaultOut", isDirectory: true)
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("LimpiaFotosVaultOut", isDirectory: true)
     }
 
     static var decryptedViewingDir: URL {

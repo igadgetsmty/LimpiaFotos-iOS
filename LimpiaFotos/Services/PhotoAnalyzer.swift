@@ -66,6 +66,14 @@ final class PhotoAnalyzer: ObservableObject {
     @Published var hiddenLoadProgress: Double = 0
     @Published var hiddenLoadStatus: String = ""
 
+    private struct HiddenCachedMeta: Codable {
+        let filename: String
+        let sizeBytes: Int64
+        let isCloudOnly: Bool
+    }
+    private var hiddenMetaCache: [String: HiddenCachedMeta] = [:]
+    private var hiddenMetaCacheLoaded: Bool = false
+
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
     @Published var trashOrder: [String] = []
@@ -306,12 +314,45 @@ final class PhotoAnalyzer: ObservableObject {
         UserDefaults.standard.set(Array(backedUpIds), forKey: Self.backedUpKey)
     }
 
+    private static var hiddenCacheFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("LimpiaFotos", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("hidden_meta_cache.json")
+    }
+
+    private func loadHiddenMetaCacheIfNeeded() {
+        guard !hiddenMetaCacheLoaded else { return }
+        hiddenMetaCacheLoaded = true
+        let url = Self.hiddenCacheFileURL
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: HiddenCachedMeta].self, from: data) else {
+            return
+        }
+        hiddenMetaCache = decoded
+    }
+
+    private func saveHiddenMetaCache() {
+        let snapshot = hiddenMetaCache
+        let url = Self.hiddenCacheFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
     /// Loads ONLY Hidden album photos & videos on demand (strictly isolated from `allItems`).
-    func loadHiddenItems() async {
+    /// Uses persistent size/filename cache keyed by asset ID so re-entering Hidden is instant
+    /// and only new hidden items are inspected with `PHAssetResource`.
+    func loadHiddenItems(forceRefresh: Bool = false) async {
         guard !isLoadingHidden else { return }
+        loadHiddenMetaCacheIfNeeded()
+
         isLoadingHidden = true
-        hiddenLoadProgress = 0.02
-        hiddenLoadStatus = "Buscando álbum Oculto..."
+        hiddenLoadProgress = 0.05
+        hiddenLoadStatus = "Abriendo álbum Oculto..."
         defer {
             isLoadingHidden = false
             hiddenLoadProgress = 1.0
@@ -363,16 +404,51 @@ final class PhotoAnalyzer: ObservableObject {
             return
         }
 
-        // Phase B: Read exact sizes in batches of 100 with live progress
-        var collected: [MediaItem] = []
-        collected.reserveCapacity(fetchedAssets.count)
-        let total = fetchedAssets.count
+        // Split into already-cached assets (instant!) vs brand-new assets
+        var itemsById: [String: MediaItem] = [:]
+        itemsById.reserveCapacity(fetchedAssets.count)
+        var uncachedAssets: [PHAsset] = []
+
+        if !forceRefresh {
+            for asset in fetchedAssets {
+                if let cached = hiddenMetaCache[asset.localIdentifier] {
+                    itemsById[asset.localIdentifier] = MediaItem(
+                        id: asset.localIdentifier,
+                        asset: asset,
+                        filename: cached.filename,
+                        isVideo: asset.mediaType == .video,
+                        sizeBytes: cached.sizeBytes,
+                        pixelWidth: asset.pixelWidth,
+                        pixelHeight: asset.pixelHeight,
+                        duration: asset.duration,
+                        creationDate: asset.creationDate,
+                        isScreenshot: asset.mediaSubtypes.contains(.photoScreenshot),
+                        isCloudOnly: cached.isCloudOnly
+                    )
+                } else {
+                    uncachedAssets.append(asset)
+                }
+            }
+        } else {
+            uncachedAssets = fetchedAssets
+        }
+
+        // Fast path: 100% cache hit -> instant display with zero PHAssetResource disk I/O!
+        if uncachedAssets.isEmpty {
+            hiddenItems = fetchedAssets.compactMap { itemsById[$0.localIdentifier] }
+            hiddenLoadStatus = "\(hiddenItems.count) elementos cargados"
+            return
+        }
+
+        // Phase B: Inspect ONLY new/uncached hidden assets in batches of 100
+        let totalNew = uncachedAssets.count
         let batchSize = 100
         var offset = 0
+        var cacheDirty = false
 
-        while offset < total {
-            let end = min(offset + batchSize, total)
-            let slice = Array(fetchedAssets[offset..<end])
+        while offset < totalNew {
+            let end = min(offset + batchSize, totalNew)
+            let slice = Array(uncachedAssets[offset..<end])
             let batch: [MediaItem] = await Task.detached(priority: .userInitiated) {
                 var out: [MediaItem] = []
                 out.reserveCapacity(slice.count)
@@ -403,14 +479,34 @@ final class PhotoAnalyzer: ObservableObject {
                 return out
             }.value
 
-            collected.append(contentsOf: batch)
+            for item in batch {
+                itemsById[item.id] = item
+                hiddenMetaCache[item.id] = HiddenCachedMeta(
+                    filename: item.filename,
+                    sizeBytes: item.sizeBytes,
+                    isCloudOnly: item.isCloudOnly
+                )
+                cacheDirty = true
+            }
+
             offset = end
-            hiddenLoadProgress = max(0.05, Double(offset) / Double(total))
-            hiddenLoadStatus = "Leyendo ocultos (\(offset)/\(total))..."
+            hiddenLoadProgress = max(0.05, Double(offset) / Double(totalNew))
+            hiddenLoadStatus = "Leyendo ocultos nuevos (\(offset)/\(totalNew))..."
         }
 
-        hiddenItems = collected
-        hiddenLoadStatus = "\(collected.count) elementos cargados"
+        // Prune removed IDs from hidden metadata cache
+        let currentIds = Set(fetchedAssets.map(\.localIdentifier))
+        let staleCount = hiddenMetaCache.keys.filter { !currentIds.contains($0) }.count
+        if staleCount > 0 {
+            hiddenMetaCache = hiddenMetaCache.filter { currentIds.contains($0.key) }
+            cacheDirty = true
+        }
+        if cacheDirty {
+            saveHiddenMetaCache()
+        }
+
+        hiddenItems = fetchedAssets.compactMap { itemsById[$0.localIdentifier] }
+        hiddenLoadStatus = "\(hiddenItems.count) elementos cargados"
     }
 
     func clearHiddenItemsFromMemory() {
@@ -430,6 +526,10 @@ final class PhotoAnalyzer: ObservableObject {
                 PHAssetChangeRequest.deleteAssets(assetsToDelete as NSArray)
             }
             hiddenItems.removeAll { idSet.contains($0.id) }
+            for id in idSet {
+                hiddenMetaCache.removeValue(forKey: id)
+            }
+            saveHiddenMetaCache()
             lastFreedBytes += bytesToFree
             return true
         } catch {

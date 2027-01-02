@@ -29,17 +29,11 @@ enum HiddenMediaTypeFilter: String, CaseIterable, Identifiable {
 
 private enum HiddenActiveSheet: Identifiable {
     case preview(MediaItem)
-    case exportVaultDrive([URL])
-    case shareVaultTelegram([URL])
 
     var id: String {
         switch self {
         case .preview(let item):
             return "prev_\(item.id)"
-        case .exportVaultDrive(let urls):
-            return "vdrive_\(urls.map(\.lastPathComponent).joined(separator: ","))"
-        case .shareVaultTelegram(let urls):
-            return "vtg_\(urls.map(\.lastPathComponent).joined(separator: ","))"
         }
     }
 }
@@ -156,10 +150,22 @@ struct HiddenMediaView: View {
         .toolbar {
             if isUnlocked {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        lockAndClear()
-                    } label: {
-                        Label("Bloquear", systemImage: "lock.fill")
+                    HStack(spacing: 12) {
+                        Button {
+                            Task {
+                                await analyzer.loadHiddenItems(forceRefresh: true)
+                                rebuildSwipeQueue()
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .disabled(analyzer.isLoadingHidden)
+
+                        Button {
+                            lockAndClear()
+                        } label: {
+                            Label("Bloquear", systemImage: "lock.fill")
+                        }
                     }
                 }
             }
@@ -188,14 +194,6 @@ struct HiddenMediaView: View {
             switch sheet {
             case .preview(let item):
                 HiddenPreviewSheet(item: item)
-            case .exportVaultDrive(let urls):
-                DocumentExportPicker(urls: urls) { ok in
-                    finishVaultExport(didComplete: ok)
-                }
-            case .shareVaultTelegram(let urls):
-                ShareActivitySheet(urls: urls) { ok in
-                    finishVaultExport(didComplete: ok)
-                }
             }
         }
         .alert("Contraseña de Bóveda AES-256", isPresented: $showVaultPasswordPrompt) {
@@ -890,13 +888,20 @@ struct HiddenMediaView: View {
                 actionErrorMessage = firstErr ?? "No se pudieron cifrar los archivos."
             } else {
                 pendingEncryptedIds = okIds
-                activeSheet = toTelegram ? .shareVaultTelegram(outURLs) : .exportVaultDrive(outURLs)
+                if toTelegram {
+                    NativeSystemPresenter.shared.presentShareSheet(urls: outURLs) { ok in
+                        finishVaultExport(didComplete: ok)
+                    }
+                } else {
+                    NativeSystemPresenter.shared.presentDocumentExportPicker(urls: outURLs) { ok in
+                        finishVaultExport(didComplete: ok)
+                    }
+                }
             }
         }
     }
 
     private func finishVaultExport(didComplete: Bool) {
-        activeSheet = nil
         if didComplete && !pendingEncryptedIds.isEmpty {
             showDeleteAfterEncryptAlert = true
         } else if !didComplete {

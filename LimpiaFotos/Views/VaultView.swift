@@ -14,24 +14,22 @@ enum VaultHomeTab: String, CaseIterable, Identifiable {
 
 private enum VaultImporterMode: Equatable {
     case addDocumentsToFolder(UUID)
+    case uploadDocumentsToDrive(URL)
     case importVaultToFolder(UUID)
     case openExternalVault
-    case linkDriveFolder
 }
 
 private enum VaultActiveSheet: Identifiable {
     case viewer(DecryptedVaultFile)
     case pickPhotosForFolder(UUID)
-    case shareVaultFiles([URL], entryIds: [UUID])
-    case exportVaultFiles([URL], entryIds: [UUID])
+    case pickPhotosForDrive(URL)
     case moveEntries([UUID], fromFolder: UUID)
 
     var id: String {
         switch self {
         case .viewer(let f): return "view_\(f.id.uuidString)"
         case .pickPhotosForFolder(let fid): return "pick_\(fid.uuidString)"
-        case .shareVaultFiles(let urls, _): return "share_\(urls.map(\.lastPathComponent).joined(separator: ","))"
-        case .exportVaultFiles(let urls, _): return "exp_\(urls.map(\.lastPathComponent).joined(separator: ","))"
+        case .pickPhotosForDrive(let url): return "pickdrive_\(url.path)"
         case .moveEntries(let ids, _): return "move_\(ids.count)"
         }
     }
@@ -161,32 +159,23 @@ struct VaultView: View {
                     VaultCryptoService.cleanupDecryptedViewing()
                 }
             case .pickPhotosForFolder(let folderId):
-                VaultPhotoPickerSheet(folderId: folderId) {
+                VaultPhotoPickerSheet(folderId: folderId, directDriveDir: nil) {
                     activeSheet = nil
                 }
                 .environmentObject(analyzer)
-            case .shareVaultFiles(let urls, let entryIds):
-                ShareActivitySheet(urls: urls) { completed in
+            case .pickPhotosForDrive(let driveDir):
+                VaultPhotoPickerSheet(folderId: nil, directDriveDir: driveDir) {
                     activeSheet = nil
-                    if completed && !entryIds.isEmpty {
-                        store.markEntriesBackedUp(entryIds)
-                    }
                 }
-            case .exportVaultFiles(let urls, let entryIds):
-                DocumentExportPicker(urls: urls) { didExport in
-                    activeSheet = nil
-                    if didExport && !entryIds.isEmpty {
-                        store.markEntriesBackedUp(entryIds)
-                    }
-                }
+                .environmentObject(analyzer)
             case .moveEntries(let entryIds, let currentFolder):
                 moveEntriesSheet(entryIds: entryIds, currentFolderId: currentFolder)
             }
         }
         .fileImporter(
             isPresented: $showFileImporter,
-            allowedContentTypes: importerMode == .linkDriveFolder ? [.folder] : [.item],
-            allowsMultipleSelection: importerMode != .linkDriveFolder && importerMode != .openExternalVault
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: importerMode != .openExternalVault
         ) { result in
             handleFileImportResult(result)
         }
@@ -447,6 +436,43 @@ struct VaultView: View {
                             .controlSize(.small)
                         }
                     }
+
+                    // Google Drive Auto-Sync Status Bar
+                    Divider()
+                    if store.hasLinkedDriveFolder {
+                        Toggle(isOn: $store.autoSyncToDrive) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Enviar automáticamente a Drive (\(store.linkedDriveFolderName ?? "Drive"))")
+                                    .font(.caption.bold())
+                                Text("Cada foto/video/doc que cifres aquí se copia en subcarpeta de tu Google Drive")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .tint(.blue)
+                    } else {
+                        HStack(spacing: 8) {
+                            Image(systemName: "externaldrive.badge.icloud")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Solo guardado en iPhone")
+                                    .font(.caption.bold())
+                                Text("Vincula tu carpeta de Google Drive para subir tus cifrados automáticamente")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Vincular Drive") {
+                                NativeSystemPresenter.shared.presentFolderPicker { url in
+                                    if let url { store.linkDriveFolder(url: url) }
+                                }
+                            }
+                            .font(.caption2.bold())
+                            .buttonStyle(.borderedProminent)
+                            .tint(.blue)
+                            .controlSize(.mini)
+                        }
+                    }
                 }
                 .padding()
                 .background(Color(.secondarySystemGroupedBackground))
@@ -632,8 +658,49 @@ struct VaultView: View {
                 .padding(32)
                 Spacer()
             } else {
+                let pendingDriveItems = items.filter { !$0.backedUpToCloud }
+
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
+                        if !pendingDriveItems.isEmpty && !isProcessing {
+                            HStack(spacing: 8) {
+                                Image(systemName: store.hasLinkedDriveFolder ? "icloud.and.arrow.up" : "externaldrive.badge.icloud")
+                                    .foregroundStyle(store.hasLinkedDriveFolder ? .blue : .orange)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("\(pendingDriveItems.count) archivo(s) aún no enviados a Drive")
+                                        .font(.caption.bold())
+                                    Text(store.hasLinkedDriveFolder
+                                         ? "Toca para copiar los .lfvault directo a Drive/\(folder.name)"
+                                         : "Vincula tu carpeta de Drive o envíalos con la app de Drive")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if store.hasLinkedDriveFolder {
+                                    Button("Subir a Drive") {
+                                        syncPendingFolderToDrive(folder: folder)
+                                    }
+                                    .font(.caption2.bold())
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.blue)
+                                    .controlSize(.mini)
+                                } else {
+                                    Button("Vincular") {
+                                        NativeSystemPresenter.shared.presentFolderPicker { url in
+                                            if let url { store.linkDriveFolder(url: url) }
+                                        }
+                                    }
+                                    .font(.caption2.bold())
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.orange)
+                                    .controlSize(.mini)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+
                         Text("\(items.count) archivo(s) · \(Formatters.bytes(store.totalBytes(in: folder.id))) · \(isSelectionMode ? "Toca para seleccionar" : "Toca para abrir")")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -680,14 +747,32 @@ struct VaultView: View {
                     }
 
                     HStack(spacing: 8) {
+                        if store.hasLinkedDriveFolder {
+                            Button {
+                                let sel = items.filter { selectedEntryIds.contains($0.id) }
+                                uploadSelectedEntriesDirectToDrive(sel, folderName: folder.name)
+                            } label: {
+                                Label("A Drive", systemImage: "icloud.and.arrow.up")
+                                    .font(.caption.bold())
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.blue)
+                        }
+
                         Button {
                             let sel = items.filter { selectedEntryIds.contains($0.id) }
                             let urls = sel.map { store.fileURL(for: $0) }
-                            activeSheet = .shareVaultFiles(urls, entryIds: sel.map(\.id))
+                            let ids = sel.map(\.id)
+                            NativeSystemPresenter.shared.presentShareSheet(urls: urls) { completed in
+                                if completed && !ids.isEmpty {
+                                    store.markEntriesBackedUp(ids)
+                                }
+                            }
                         } label: {
-                            Label("Drive / TG", systemImage: "square.and.arrow.up")
+                            Label(store.hasLinkedDriveFolder ? "App / TG" : "Drive / TG", systemImage: "square.and.arrow.up")
                                 .font(.caption.bold())
-                                .frame(maxWidth: .infinity)
+                                .frame(maxWidth: store.hasLinkedDriveFolder ? nil : .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.indigo)
@@ -811,11 +896,14 @@ struct VaultView: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            importerMode = .linkDriveFolder
-                            showFileImporter = true
+                            NativeSystemPresenter.shared.presentFolderPicker { url in
+                                if let url {
+                                    store.linkDriveFolder(url: url)
+                                }
+                            }
                         } label: {
                             Label(
-                                store.linkedDriveFolderName == nil ? "Vincular carpeta de Drive" : "Cambiar carpeta",
+                                store.linkedDriveFolderName == nil ? "Vincular carpeta de Drive" : "Cambiar",
                                 systemImage: "folder.badge.gearshape"
                             )
                             .font(.caption.bold())
@@ -824,7 +912,28 @@ struct VaultView: View {
                         .tint(.blue)
                         .controlSize(.small)
 
-                        if store.linkedDriveFolderName != nil {
+                        if store.linkedDriveFolderName != nil,
+                           let targetDir = store.linkedDriveCurrentURL ?? store.linkedDriveRootURL {
+                            Menu {
+                                Button {
+                                    activeSheet = .pickPhotosForDrive(targetDir)
+                                } label: {
+                                    Label("Fotos y Videos de Fototeca", systemImage: "photo.on.rectangle")
+                                }
+                                Button {
+                                    importerMode = .uploadDocumentsToDrive(targetDir)
+                                    showFileImporter = true
+                                } label: {
+                                    Label("Documentos (PDF, Word, Excel…)", systemImage: "doc.badge.plus")
+                                }
+                            } label: {
+                                Label("Subir aquí", systemImage: "icloud.and.arrow.up")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.indigo)
+                            .controlSize(.small)
+
                             Button {
                                 store.refreshLinkedDriveFolder(at: store.linkedDriveCurrentURL)
                             } label: {
@@ -1132,6 +1241,67 @@ struct VaultView: View {
         }
     }
 
+    private func syncPendingFolderToDrive(folder: VaultFolder) {
+        guard !isProcessing else { return }
+        isProcessing = true
+        processProgress = 0.05
+        processStatus = "Subiendo archivos pendientes a Drive..."
+        Task {
+            let res = await store.syncFolderToLinkedDrive(folderId: folder.id) { pct, status in
+                Task { @MainActor in
+                    processProgress = max(0.05, pct)
+                    processStatus = status
+                }
+            }
+            isProcessing = false
+            if res.failed > 0 {
+                vaultErrorMessage = "Se subieron \(res.synced) archivo(s) a Drive, pero \(res.failed) fallaron: \(res.lastError ?? "Error de Drive"). Puedes usar Seleccionar → App / TG para enviarlos con la app de Google Drive."
+            } else if res.synced > 0 {
+                vaultErrorMessage = "Listo: se copiaron \(res.synced) archivo(s) cifrados (.lfvault) a tu carpeta de Google Drive (\(store.linkedDriveFolderName ?? "Drive")/\(folder.name))."
+            }
+        }
+    }
+
+    private func uploadSelectedEntriesDirectToDrive(_ entries: [VaultEntry], folderName: String) {
+        guard !entries.isEmpty, !isProcessing else { return }
+        isProcessing = true
+        processProgress = 0.05
+        processStatus = "Copiando \(entries.count) archivo(s) a Drive..."
+        Task {
+            var syncedIds: [UUID] = []
+            var failed = 0
+            var lastErr: String?
+            for (idx, entry) in entries.enumerated() {
+                processProgress = max(0.05, Double(idx) / Double(entries.count))
+                processStatus = "Copiando \(idx + 1)/\(entries.count): \(entry.originalFilename)..."
+                let localFile = store.fileURL(for: entry)
+                let cleanName = VaultLibraryStore.cleanVaultExportFilename(originalFilename: entry.originalFilename)
+                do {
+                    _ = try await store.copyFileToLinkedDrive(
+                        sourceURL: localFile,
+                        subfolderName: folderName,
+                        preferredFilename: cleanName
+                    )
+                    syncedIds.append(entry.id)
+                } catch {
+                    failed += 1
+                    lastErr = error.localizedDescription
+                }
+            }
+            if !syncedIds.isEmpty {
+                store.markEntriesBackedUp(syncedIds)
+            }
+            isProcessing = false
+            selectedEntryIds.removeAll()
+            isSelectionMode = false
+            if failed > 0 {
+                vaultErrorMessage = "Se copiaron \(syncedIds.count) archivo(s) a Drive, pero \(failed) fallaron: \(lastErr ?? "Error"). Usa \"App / TG\" para enviarlos con la app de Google Drive."
+            } else {
+                vaultErrorMessage = "Listo: se copiaron \(syncedIds.count) archivo(s) cifrados (.lfvault) a Drive/\(folderName)."
+            }
+        }
+    }
+
     private func handleFileImportResult(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let err):
@@ -1139,8 +1309,6 @@ struct VaultView: View {
         case .success(let urls):
             guard let first = urls.first else { return }
             switch importerMode {
-            case .linkDriveFolder:
-                store.linkDriveFolder(url: first)
             case .openExternalVault:
                 decryptAndOpen(url: first)
             case .addDocumentsToFolder(let folderId):
@@ -1149,13 +1317,15 @@ struct VaultView: View {
                 processProgress = 0.05
                 processStatus = "Cifrando \(urls.count) documento(s)..."
                 Task {
+                    var syncedCount = 0
+                    var totalAdded = 0
                     var firstErr: String?
                     for (idx, docURL) in urls.enumerated() {
                         let base = Double(idx) / Double(urls.count)
                         let step = 1.0 / Double(urls.count)
                         processStatus = "Cifrando \(idx + 1)/\(urls.count): \(docURL.lastPathComponent)..."
                         do {
-                            _ = try await store.addLocalDocument(
+                            let entry = try await store.addLocalDocument(
                                 sourceURL: docURL,
                                 folderId: folderId,
                                 password: pwd
@@ -1164,12 +1334,65 @@ struct VaultView: View {
                                     processProgress = min(0.99, base + pct * step)
                                 }
                             }
+                            totalAdded += 1
+                            if entry.backedUpToCloud { syncedCount += 1 }
                         } catch {
                             if firstErr == nil { firstErr = error.localizedDescription }
                         }
                     }
                     isProcessing = false
-                    if let firstErr { vaultErrorMessage = firstErr }
+                    if let firstErr {
+                        vaultErrorMessage = firstErr
+                    } else if store.hasLinkedDriveFolder && store.autoSyncToDrive {
+                        if syncedCount == totalAdded {
+                            vaultErrorMessage = "Se cifraron y enviaron \(syncedCount) documento(s) automáticamente a tu carpeta de Google Drive ✓."
+                        } else if let syncErr = store.lastDriveSyncError {
+                            vaultErrorMessage = "Guardado en Bóveda local, pero falló el envío a Drive: \(syncErr)"
+                        }
+                    }
+                }
+            case .uploadDocumentsToDrive(let targetDir):
+                guard let pwd = auth.unlockedPassword else { return }
+                isProcessing = true
+                processProgress = 0.05
+                processStatus = "Cifrando y subiendo \(urls.count) documento(s) a Drive..."
+                Task {
+                    var uploaded = 0
+                    var firstErr: String?
+                    for (idx, docURL) in urls.enumerated() {
+                        let base = Double(idx) / Double(urls.count)
+                        let step = 1.0 / Double(urls.count)
+                        processStatus = "Cifrando \(idx + 1)/\(urls.count): \(docURL.lastPathComponent)..."
+                        let accessed = docURL.startAccessingSecurityScopedResource()
+                        defer { if accessed { docURL.stopAccessingSecurityScopedResource() } }
+                        do {
+                            let staged = try await VaultCryptoService.encryptLocalFile(
+                                sourceURL: docURL,
+                                password: pwd,
+                                mediaKind: "document"
+                            ) { pct in
+                                Task { @MainActor in
+                                    processProgress = min(0.99, base + pct * step)
+                                }
+                            }
+                            let cleanName = VaultLibraryStore.cleanVaultExportFilename(originalFilename: docURL.lastPathComponent)
+                            _ = try await store.copyFileToLinkedDrive(
+                                sourceURL: staged,
+                                preferredFilename: cleanName,
+                                explicitTargetDir: targetDir
+                            )
+                            try? FileManager.default.removeItem(at: staged)
+                            uploaded += 1
+                        } catch {
+                            if firstErr == nil { firstErr = error.localizedDescription }
+                        }
+                    }
+                    isProcessing = false
+                    if uploaded > 0 && firstErr == nil {
+                        vaultErrorMessage = "Listo: se cifraron y subieron \(uploaded) documento(s) directo a tu carpeta de Google Drive ✓."
+                    } else if let firstErr {
+                        vaultErrorMessage = firstErr
+                    }
                 }
             case .importVaultToFolder(let folderId):
                 guard let pwd = auth.unlockedPassword else { return }
@@ -1232,10 +1455,11 @@ struct VaultView: View {
     }
 }
 
-// MARK: - Built-in Photo/Video Picker to Add & Encrypt into a Vault Folder
+// MARK: - Built-in Photo/Video Picker to Add & Encrypt into a Vault Folder or Directly into Linked Google Drive
 
 private struct VaultPhotoPickerSheet: View {
-    let folderId: UUID
+    let folderId: UUID?
+    let directDriveDir: URL?
     let onDismiss: () -> Void
 
     @EnvironmentObject private var analyzer: PhotoAnalyzer
@@ -1248,13 +1472,21 @@ private struct VaultPhotoPickerSheet: View {
     @State private var progress: Double = 0
     @State private var statusText: String = ""
     @State private var encryptedIds: [String] = []
-    @State private var showTrashOffer: Bool = false
+    @State private var createdEntryIds: [UUID] = []
+    @State private var createdVaultURLs: [URL] = []
+    @State private var syncedToDriveCount: Int = 0
+    @State private var driveSyncNotice: String?
+    @State private var showPostEncryptAlert: Bool = false
     @State private var errorMsg: String?
 
     private var candidates: [MediaItem] {
         showVideosOnly
             ? analyzer.heavyVideos
             : analyzer.allItems.filter { !$0.isVideo }
+    }
+
+    private var willAutoSendToDrive: Bool {
+        directDriveDir != nil || (store.hasLinkedDriveFolder && store.autoSyncToDrive)
     }
 
     var body: some View {
@@ -1265,7 +1497,33 @@ private struct VaultPhotoPickerSheet: View {
                     Text("Fotos (\(analyzer.totalImagesCount))").tag(false)
                 }
                 .pickerStyle(.segmented)
-                .padding()
+                .padding(.horizontal)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+
+                // Clear Drive destination indicator
+                HStack(spacing: 8) {
+                    Image(systemName: willAutoSendToDrive ? "checkmark.icloud.fill" : "iphone")
+                        .foregroundStyle(willAutoSendToDrive ? .blue : .orange)
+                    if let dir = directDriveDir {
+                        Text("Se cifrarán y subirán directo a Drive/\(dir.lastPathComponent)")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                    } else if store.hasLinkedDriveFolder {
+                        Text(store.autoSyncToDrive
+                             ? "Auto-envío activo: se cifran en Bóveda y se copian a Drive (\(store.linkedDriveFolderName ?? "Drive"))"
+                             : "Solo guardado en iPhone (auto-envío a Drive apagado)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Sin carpeta de Drive vinculada: se guardarán aquí y podrás enviarlos con la app de Drive/Telegram.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 8)
 
                 List {
                     ForEach(candidates.prefix(300)) { item in
@@ -1315,13 +1573,18 @@ private struct VaultPhotoPickerSheet: View {
                             Button {
                                 runAddToVault()
                             } label: {
-                                Label("Cifrar y guardar \(selectedIds.count) en Bóveda", systemImage: "lock.shield.fill")
-                                    .font(.headline)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
+                                Label(
+                                    willAutoSendToDrive
+                                        ? "Cifrar y enviar \(selectedIds.count) a Drive"
+                                        : "Cifrar y guardar \(selectedIds.count) en Bóveda",
+                                    systemImage: willAutoSendToDrive ? "icloud.and.arrow.up" : "lock.shield.fill"
+                                )
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(.indigo)
+                            .tint(willAutoSendToDrive ? .blue : .indigo)
                         }
                     }
                     .padding()
@@ -1329,7 +1592,7 @@ private struct VaultPhotoPickerSheet: View {
                     .overlay(Divider(), alignment: .top)
                 }
             }
-            .navigationTitle("Agregar a carpeta")
+            .navigationTitle(directDriveDir != nil ? "Subir cifrado a Drive" : "Agregar a carpeta")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -1337,16 +1600,41 @@ private struct VaultPhotoPickerSheet: View {
                         .disabled(isEncrypting)
                 }
             }
-            .alert("¿Enviar originales a Papelera?", isPresented: $showTrashOffer) {
-                Button("Enviar \(encryptedIds.count) a Papelera", role: .destructive) {
+            .alert(
+                syncedToDriveCount == encryptedIds.count && syncedToDriveCount > 0
+                    ? "Cifrado y enviado a Drive ✓"
+                    : "Cifrado en Bóveda",
+                isPresented: $showPostEncryptAlert
+            ) {
+                if syncedToDriveCount < encryptedIds.count && !createdVaultURLs.isEmpty {
+                    Button("Enviar ahora con app Drive / TG") {
+                        let urls = createdVaultURLs
+                        let entryIds = createdEntryIds
+                        onDismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            NativeSystemPresenter.shared.presentShareSheet(urls: urls) { ok in
+                                if ok && !entryIds.isEmpty {
+                                    store.markEntriesBackedUp(entryIds)
+                                }
+                            }
+                        }
+                    }
+                }
+                Button("Enviar \(encryptedIds.count) originales a Papelera", role: .destructive) {
                     analyzer.stageForTrash(encryptedIds, reason: "Guardado en Bóveda cifrada")
                     onDismiss()
                 }
-                Button("Conservar en Fotos", role: .cancel) {
+                Button("Listo", role: .cancel) {
                     onDismiss()
                 }
             } message: {
-                Text("Se cifraron \(encryptedIds.count) archivo(s) dentro de tu Bóveda. ¿Quieres enviar las copias sin cifrar de Apple Fotos a la Papelera segura?")
+                if let notice = driveSyncNotice {
+                    Text(notice)
+                } else if syncedToDriveCount == encryptedIds.count && syncedToDriveCount > 0 {
+                    Text("Se cifraron \(encryptedIds.count) archivo(s) y se copiaron automáticamente a tu carpeta de Google Drive ✓.\n\n¿Deseas enviar las copias sin cifrar de Apple Fotos a la Papelera segura?")
+                } else {
+                    Text("Se cifraron \(encryptedIds.count) archivo(s) en tu Bóveda del iPhone. Para mandarlos a Google Drive o Telegram toca \"Enviar ahora con app Drive / TG\" o vincula tu carpeta de Drive.")
+                }
             }
             .alert(
                 "Error",
@@ -1367,35 +1655,77 @@ private struct VaultPhotoPickerSheet: View {
         isEncrypting = true
         progress = 0.02
         statusText = "Cifrando \(targets.count) archivo(s)..."
+        driveSyncNotice = nil
 
         Task {
             var okIds: [String] = []
+            var newEntryIds: [UUID] = []
+            var vaultURLs: [URL] = []
+            var syncedCount = 0
             var firstErr: String?
+            var syncErr: String?
+
             for (idx, item) in targets.enumerated() {
                 let base = Double(idx) / Double(targets.count)
                 let step = 1.0 / Double(targets.count)
                 statusText = "Cifrando \(idx + 1)/\(targets.count): \(item.filename)..."
                 do {
-                    _ = try await store.addPhotoAsset(
-                        item: item,
-                        folderId: folderId,
-                        password: pwd
-                    ) { pct in
-                        Task { @MainActor in
-                            progress = min(0.99, base + pct * step)
+                    if let directDir = directDriveDir {
+                        // Direct encrypt & copy straight into the open Drive folder
+                        let staged = try await VaultCryptoService.encryptPhotoAsset(
+                            item: item,
+                            password: pwd
+                        ) { pct in
+                            Task { @MainActor in
+                                progress = min(0.99, base + pct * step)
+                            }
+                        }
+                        statusText = "Copiando a Drive \(idx + 1)/\(targets.count)..."
+                        let cleanName = VaultLibraryStore.cleanVaultExportFilename(originalFilename: item.filename)
+                        _ = try await store.copyFileToLinkedDrive(
+                            sourceURL: staged,
+                            preferredFilename: cleanName,
+                            explicitTargetDir: directDir
+                        )
+                        try? FileManager.default.removeItem(at: staged)
+                        okIds.append(item.id)
+                        syncedCount += 1
+                    } else if let fId = folderId {
+                        let entry = try await store.addPhotoAsset(
+                            item: item,
+                            folderId: fId,
+                            password: pwd
+                        ) { pct in
+                            Task { @MainActor in
+                                progress = min(0.99, base + pct * step)
+                            }
+                        }
+                        okIds.append(item.id)
+                        newEntryIds.append(entry.id)
+                        vaultURLs.append(store.fileURL(for: entry))
+                        if entry.backedUpToCloud {
+                            syncedCount += 1
+                        } else if let err = store.lastDriveSyncError, syncErr == nil {
+                            syncErr = err
                         }
                     }
-                    okIds.append(item.id)
                 } catch {
                     if firstErr == nil { firstErr = error.localizedDescription }
                 }
             }
+
             isEncrypting = false
             if okIds.isEmpty {
                 errorMsg = firstErr ?? "No se pudieron cifrar los archivos."
             } else {
                 encryptedIds = okIds
-                showTrashOffer = true
+                createdEntryIds = newEntryIds
+                createdVaultURLs = vaultURLs
+                syncedToDriveCount = syncedCount
+                if let syncErr {
+                    driveSyncNotice = "Se cifraron \(okIds.count) archivo(s) en Bóveda, pero la copia automática a Drive reportó: \(syncErr)\n\nToca \"Enviar ahora con app Drive / TG\" para subirlos directo con la app de Google Drive."
+                }
+                showPostEncryptAlert = true
             }
         }
     }
@@ -1408,7 +1738,6 @@ struct VaultDecryptedViewerSheet: View {
     let onClose: () -> Void
 
     @State private var player: AVPlayer?
-    @State private var showExportCopy: Bool = false
 
     private var isVideo: Bool {
         let ext = file.fileURL.pathExtension.lowercased()
@@ -1451,7 +1780,7 @@ struct VaultDecryptedViewerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
-                        showExportCopy = true
+                        NativeSystemPresenter.shared.presentShareSheet(urls: [file.fileURL])
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                     }
@@ -1476,11 +1805,6 @@ struct VaultDecryptedViewerSheet: View {
                 player?.pause()
                 player = nil
                 VaultCryptoService.cleanupDecryptedViewing()
-            }
-            .sheet(isPresented: $showExportCopy) {
-                ShareActivitySheet(urls: [file.fileURL]) { _ in
-                    showExportCopy = false
-                }
             }
         }
     }
