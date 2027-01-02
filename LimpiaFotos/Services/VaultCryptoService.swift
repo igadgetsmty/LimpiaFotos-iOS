@@ -668,7 +668,7 @@ final class VaultAuthManager: ObservableObject {
 
     func lock() {
         unlockedPassword = nil
-        VaultCryptoService.cleanupDecryptedViewing()
+        VaultLibraryStore.shared.lockSession()
     }
 
     func configureMasterPassword(_ password: String, enableBiometrics: Bool) -> Bool {
@@ -685,6 +685,7 @@ final class VaultAuthManager: ObservableObject {
         }
 
         unlockedPassword = password
+        VaultLibraryStore.shared.unlockSession(password: password)
         refreshState()
         return true
     }
@@ -695,6 +696,7 @@ final class VaultAuthManager: ObservableObject {
             return false
         }
         unlockedPassword = password
+        VaultLibraryStore.shared.unlockSession(password: password)
         return true
     }
 
@@ -714,6 +716,7 @@ final class VaultAuthManager: ObservableObject {
             )
             if ok {
                 unlockedPassword = savedPwd
+                VaultLibraryStore.shared.unlockSession(password: savedPwd)
                 return true
             }
             return false
@@ -727,6 +730,7 @@ final class VaultAuthManager: ObservableObject {
         deleteKeychain(account: Self.biometricPwdAccount)
         UserDefaults.standard.set(false, forKey: Self.biometricPrefKey)
         unlockedPassword = nil
+        VaultLibraryStore.shared.lockSession()
         refreshState()
     }
 

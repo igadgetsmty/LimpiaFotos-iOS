@@ -4,9 +4,23 @@ import Photos
 import SwiftUI
 import UIKit
 
-enum HiddenFilter: String, CaseIterable, Identifiable {
-    case heaviest = "Más pesados"
+enum HiddenViewMode: String, CaseIterable, Identifiable {
+    case grid = "Cuadrícula"
+    case swipe = "Modo Swipe"
+
+    var id: String { rawValue }
+}
+
+enum HiddenSortOrder: String, CaseIterable, Identifiable {
+    case largest = "Más pesados"
+    case smallest = "Más ligeros"
     case recent = "Recientes"
+
+    var id: String { rawValue }
+}
+
+enum HiddenMediaTypeFilter: String, CaseIterable, Identifiable {
+    case all = "Todos"
     case videos = "Videos"
     case photos = "Fotos"
 
@@ -36,17 +50,27 @@ struct HiddenMediaView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var isUnlocked: Bool = false
+    @State private var isAuthenticating: Bool = false
     @State private var authError: String?
     @State private var didAttemptUnlock: Bool = false
 
-    @State private var filter: HiddenFilter = .heaviest
+    @State private var viewMode: HiddenViewMode = .grid
+    @State private var sortOrder: HiddenSortOrder = .largest
+    @State private var typeFilter: HiddenMediaTypeFilter = .all
     @State private var selectedIds: Set<String> = []
     @State private var isDeleting: Bool = false
     @State private var lastDeletedCount: Int = 0
     @State private var showDeleteSuccess: Bool = false
     @State private var activeSheet: HiddenActiveSheet?
 
-    // Direct encrypt-to-Vault (Drive / Telegram) right from Hidden
+    // Dedicated Swipe deck state (strictly isolated inside Hidden!)
+    @State private var swipeQueueIds: [String] = []
+    @State private var swipeIndex: Int = 0
+    @State private var swipeHistory: [(id: String, markedTrash: Bool)] = []
+    @State private var swipeDragOffset: CGSize = .zero
+    @State private var isSwipeTransitioning: Bool = false
+
+    // Direct encrypt-to-Vault right from Hidden
     @State private var isEncrypting: Bool = false
     @State private var encryptProgress: Double = 0
     @State private var encryptStatus: String = ""
@@ -63,16 +87,40 @@ struct HiddenMediaView: View {
     ]
 
     private var visibleItems: [MediaItem] {
-        switch filter {
-        case .heaviest:
-            return analyzer.hiddenItems.sorted { $0.sizeBytes > $1.sizeBytes }
-        case .recent:
-            return analyzer.hiddenItems.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+        let filtered: [MediaItem]
+        switch typeFilter {
+        case .all:
+            filtered = analyzer.hiddenItems
         case .videos:
-            return analyzer.hiddenItems.filter { $0.isVideo }.sorted { $0.sizeBytes > $1.sizeBytes }
+            filtered = analyzer.hiddenItems.filter { $0.isVideo }
         case .photos:
-            return analyzer.hiddenItems.filter { !$0.isVideo }.sorted { $0.sizeBytes > $1.sizeBytes }
+            filtered = analyzer.hiddenItems.filter { !$0.isVideo }
         }
+
+        switch sortOrder {
+        case .largest:
+            return filtered.sorted { $0.sizeBytes > $1.sizeBytes }
+        case .smallest:
+            return filtered.sorted { $0.sizeBytes < $1.sizeBytes }
+        case .recent:
+            return filtered.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+        }
+    }
+
+    private var hiddenById: [String: MediaItem] {
+        Dictionary(uniqueKeysWithValues: analyzer.hiddenItems.map { ($0.id, $0) })
+    }
+
+    private var currentSwipeItem: MediaItem? {
+        var idx = swipeIndex
+        let map = hiddenById
+        while idx < swipeQueueIds.count {
+            if let item = map[swipeQueueIds[idx]] {
+                return item
+            }
+            idx += 1
+        }
+        return nil
     }
 
     private var totalHiddenBytes: Int64 {
@@ -125,10 +173,16 @@ struct HiddenMediaView: View {
         .onDisappear {
             lockAndClear()
         }
+        // IMPORTANT: Lock ONLY on `.background`, NOT `.inactive` (Face ID / sheets trigger `.inactive`!)
         .onChange(of: scenePhase) { phase in
-            if phase == .background || phase == .inactive {
+            if phase == .background {
                 lockAndClear()
             }
+        }
+        .onChange(of: sortOrder) { _ in rebuildSwipeQueue() }
+        .onChange(of: typeFilter) { _ in rebuildSwipeQueue() }
+        .onChange(of: viewMode) { newMode in
+            if newMode == .swipe { rebuildSwipeQueue() }
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -168,6 +222,7 @@ struct HiddenMediaView: View {
                         selectedIds.subtract(ids)
                         lastDeletedCount = ids.count
                         showDeleteSuccess = true
+                        rebuildSwipeQueue()
                     }
                     pendingEncryptedIds.removeAll()
                 }
@@ -205,7 +260,7 @@ struct HiddenMediaView: View {
             VStack(spacing: 6) {
                 Text("Álbum Oculto protegido")
                     .font(.title2.bold())
-                Text("Tus fotos y videos ocultos se analizan y depuran completamente aparte: nunca se mezclan con las fotos normales ni aparecen en la papelera general.")
+                Text("Tus fotos y videos ocultos se depuran completamente aparte (con Cuadrícula o Modo Swipe y orden por tamaño). Nunca se mezclan con tus fotos normales.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -228,6 +283,7 @@ struct HiddenMediaView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.purple)
+            .disabled(isAuthenticating)
 
             Spacer()
         }
@@ -235,213 +291,527 @@ struct HiddenMediaView: View {
         .background(Color(.systemGroupedBackground))
     }
 
-    // MARK: - Unlocked Hidden Gallery
+    // MARK: - Unlocked Hidden Gallery + Swipe
 
     private var unlockedContentView: some View {
         VStack(spacing: 0) {
             if analyzer.isLoadingHidden {
                 Spacer()
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("Cargando álbum Oculto...")
-                        .font(.subheadline)
+                VStack(spacing: 14) {
+                    ProgressView(value: analyzer.hiddenLoadProgress)
+                        .tint(.purple)
+                        .padding(.horizontal, 44)
+                    Text(analyzer.hiddenLoadStatus.isEmpty ? "Cargando álbum Oculto..." : analyzer.hiddenLoadStatus)
+                        .font(.subheadline.bold())
+                    Text("\(Int(analyzer.hiddenLoadProgress * 100))%")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             } else if analyzer.hiddenItems.isEmpty {
                 Spacer()
-                VStack(spacing: 12) {
+                VStack(spacing: 14) {
                     Image(systemName: "eye.slash")
                         .font(.system(size: 46))
                         .foregroundStyle(.purple)
-                    Text("Sin elementos en Oculto")
+                    Text("iOS no mostró archivos ocultos")
                         .font(.headline)
-                    Text("No se encontraron fotos ni videos en tu álbum Oculto.\n\nNota de iOS: Si sí tienes archivos ocultos pero no aparecen aquí, revisa en Configuración del iPhone → Apps → Fotos que esté activado \"Mostrar álbum Oculto\".")
+                    Text("Por privacidad de iOS 16+, si tienes encendido \"Usar Face ID\" en Configuración del iPhone → Apps → Fotos, Apple bloquea el álbum Oculto a todas las apps externas.\n\nApágalo temporalmente, toca \"Volver a buscar\" para depurar aquí, y vuelve a encenderlo al terminar.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Label("Abrir Configuración", systemImage: "gear")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+
+                        Button {
+                            Task {
+                                await analyzer.loadHiddenItems()
+                                rebuildSwipeQueue()
+                            }
+                        } label: {
+                            Label("Volver a buscar", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(28)
+                Spacer()
+            } else {
+                // Top controls: Cuadrícula vs Modo Swipe + Sort & Type filters
+                VStack(spacing: 8) {
+                    Picker("Vista", selection: $viewMode) {
+                        ForEach(HiddenViewMode.allCases) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 8) {
+                        Picker("Tipo", selection: $typeFilter) {
+                            ForEach(HiddenMediaTypeFilter.allCases) { t in
+                                Text(t.rawValue).tag(t)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        Menu {
+                            ForEach(HiddenSortOrder.allCases) { ord in
+                                Button {
+                                    sortOrder = ord
+                                } label: {
+                                    if sortOrder == ord {
+                                        Label(ord.rawValue, systemImage: "checkmark")
+                                    } else {
+                                        Text(ord.rawValue)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(sortOrder.rawValue, systemImage: "arrow.up.arrow.down")
+                                .font(.caption.bold())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color(.secondarySystemGroupedBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color(.systemGroupedBackground))
+
+                if viewMode == .grid {
+                    hiddenGridView
+                } else {
+                    hiddenSwipeView
+                }
+
+                // Dedicated Sticky Action Bar (Delete directly OR Encrypt to Vault)
+                if isEncrypting || !selectedIds.isEmpty {
+                    stickyActionBar
+                }
+            }
+        }
+        .background(Color(.systemGroupedBackground))
+    }
+
+    private var hiddenGridView: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                // Summary Card
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Espacio en Álbum Oculto")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(Formatters.bytes(totalHiddenBytes))
+                                .font(.title2.bold().monospacedDigit())
+                                .foregroundStyle(.purple)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("\(analyzer.hiddenItems.count) elementos")
+                                .font(.subheadline.bold().monospacedDigit())
+                            Text("\(hiddenPhotosCount) fotos · \(hiddenVideosCount) videos")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if showDeleteSuccess {
+                        Label(
+                            "Se enviaron \(lastDeletedCount) archivo(s) a Eliminados de Fotos",
+                            systemImage: "checkmark.seal.fill"
+                        )
+                        .font(.caption.bold())
+                        .foregroundStyle(.green)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Seleccionar visibles (\(min(visibleItems.count, 100)))") {
+                            selectedIds.formUnion(visibleItems.prefix(100).map(\.id))
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if !selectedIds.isEmpty {
+                            Button("Desmarcar (\(selectedIds.count))") {
+                                selectedIds.removeAll()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .padding()
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                Text("Orden: \(sortOrder.rawValue) · Toca para marcar · Mantén presionado para ver")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                LazyVGrid(columns: gridColumns, spacing: 12) {
+                    ForEach(visibleItems) { item in
+                        let isSelected = selectedIds.contains(item.id)
+                        MediaGridTile(
+                            item: item,
+                            badgeText: item.isVideo ? "Oculto Vid" : "Oculto",
+                            badgeColor: .purple,
+                            isQueued: isSelected,
+                            onTapPreview: { activeSheet = .preview(item) },
+                            onToggleTrash: {
+                                if isSelected {
+                                    selectedIds.remove(item.id)
+                                } else {
+                                    selectedIds.insert(item.id)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            .padding()
+        }
+    }
+
+    // MARK: - Dedicated Hidden Swipe View
+
+    private var hiddenSwipeView: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("Pendientes: \(max(0, swipeQueueIds.count - swipeIndex)) de \(swipeQueueIds.count) (\(sortOrder.rawValue))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    undoHiddenSwipe()
+                } label: {
+                    Label("Deshacer", systemImage: "arrow.uturn.backward")
+                        .font(.caption.bold())
+                }
+                .disabled(swipeHistory.isEmpty || isSwipeTransitioning)
+            }
+            .padding(.horizontal)
+
+            if let item = currentSwipeItem {
+                Spacer(minLength: 0)
+
+                hiddenSwipeCard(for: item)
+                    .id(item.id)
+                    .offset(x: swipeDragOffset.width, y: swipeDragOffset.height * 0.25)
+                    .rotationEffect(.degrees(Double(swipeDragOffset.width) / 22.0))
+                    .gesture(
+                        DragGesture()
+                            .onChanged { val in
+                                guard !isSwipeTransitioning else { return }
+                                swipeDragOffset = val.translation
+                            }
+                            .onEnded { val in
+                                guard !isSwipeTransitioning else { return }
+                                if val.translation.width > 100 {
+                                    performHiddenSwipe(markTrash: false)
+                                } else if val.translation.width < -100 {
+                                    performHiddenSwipe(markTrash: true)
+                                } else {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                                        swipeDragOffset = .zero
+                                    }
+                                }
+                            }
+                    )
+                    .padding(.horizontal)
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 16) {
                     Button {
-                        Task { await analyzer.loadHiddenItems() }
+                        performHiddenSwipe(markTrash: true)
                     } label: {
-                        Label("Volver a buscar", systemImage: "arrow.clockwise")
+                        Label("Marcar borrar", systemImage: "trash.fill")
+                            .font(.subheadline.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(isSwipeTransitioning)
+
+                    Button {
+                        performHiddenSwipe(markTrash: false)
+                    } label: {
+                        Label("Conservar", systemImage: "checkmark")
+                            .font(.subheadline.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .disabled(isSwipeTransitioning)
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 8)
+            } else {
+                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "hand.thumbsup.fill")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.purple)
+                    Text("¡Cola de Ocultos completada!")
+                        .font(.headline)
+                    Text("Usa la barra de abajo para eliminar o cifrar a tu Bóveda los elementos marcados.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("Reiniciar cola") {
+                        rebuildSwipeQueue()
                     }
                     .buttonStyle(.bordered)
                 }
                 .padding(28)
                 Spacer()
-            } else {
-                ScrollView {
-                    VStack(spacing: 14) {
-                        // Summary Card
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Espacio en Álbum Oculto")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text(Formatters.bytes(totalHiddenBytes))
-                                        .font(.title2.bold().monospacedDigit())
-                                        .foregroundStyle(.purple)
-                                }
-                                Spacer()
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    Text("\(analyzer.hiddenItems.count) elementos")
-                                        .font(.subheadline.bold().monospacedDigit())
-                                    Text("\(hiddenPhotosCount) fotos · \(hiddenVideosCount) videos")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+            }
+        }
+        .padding(.top, 4)
+    }
 
-                            if showDeleteSuccess {
-                                Label(
-                                    "Se enviaron \(lastDeletedCount) archivo(s) a Eliminados de Fotos",
-                                    systemImage: "checkmark.seal.fill"
-                                )
-                                .font(.caption.bold())
-                                .foregroundStyle(.green)
-                            }
+    @ViewBuilder
+    private func hiddenSwipeCard(for item: MediaItem) -> some View {
+        let keepAlpha = min(1.0, max(0.0, Double(swipeDragOffset.width) / 100.0))
+        let trashAlpha = min(1.0, max(0.0, Double(-swipeDragOffset.width) / 100.0))
 
-                            HStack(spacing: 8) {
-                                Button("Seleccionar visibles (\(min(visibleItems.count, 100)))") {
-                                    selectedIds.formUnion(visibleItems.prefix(100).map(\.id))
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+        VStack(spacing: 0) {
+            ZStack {
+                Color.black
+                AssetThumbnailView(
+                    asset: item.asset,
+                    targetSize: CGSize(width: 900, height: 900),
+                    contentMode: .fit
+                )
+                .id(item.id)
+                .onTapGesture {
+                    guard !isSwipeTransitioning else { return }
+                    activeSheet = .preview(item)
+                }
 
-                                if !selectedIds.isEmpty {
-                                    Button("Desmarcar (\(selectedIds.count))") {
-                                        selectedIds.removeAll()
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                            }
-                        }
-                        .padding()
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                if item.isVideo {
+                    Button {
+                        guard !isSwipeTransitioning else { return }
+                        activeSheet = .preview(item)
+                    } label: {
+                        Image(systemName: "play.circle.fill")
+                            .font(.system(size: 54))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .shadow(radius: 6)
+                    }
+                }
 
-                        Picker("Filtro", selection: $filter) {
-                            ForEach(HiddenFilter.allCases) { f in
-                                Text(f.rawValue).tag(f)
-                            }
-                        }
-                        .pickerStyle(.segmented)
+                VStack {
+                    HStack {
+                        Text("CONSERVAR")
+                            .font(.title3.weight(.black))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .foregroundStyle(.green)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.green, lineWidth: 3))
+                            .rotationEffect(.degrees(-12))
+                            .opacity(keepAlpha)
 
-                        Text("Separado de tus fotos normales · Toca para seleccionar · Mantén presionado para ver")
+                        Spacer()
+
+                        Text("ELIMINAR")
+                            .font(.title3.weight(.black))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .foregroundStyle(.red)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red, lineWidth: 3))
+                            .rotationEffect(.degrees(12))
+                            .opacity(trashAlpha)
+                    }
+                    .padding(16)
+                    Spacer()
+                }
+            }
+            .frame(maxHeight: 380)
+            .clipped()
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.filename)
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(item.isVideo ? "Video oculto · \(Formatters.duration(item.duration))" : "Foto oculta · \(item.resolutionLabel)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        LazyVGrid(columns: gridColumns, spacing: 12) {
-                            ForEach(visibleItems) { item in
-                                let isSelected = selectedIds.contains(item.id)
-                                MediaGridTile(
-                                    item: item,
-                                    badgeText: item.isVideo ? "Oculto Vid" : "Oculto",
-                                    badgeColor: .purple,
-                                    isQueued: isSelected,
-                                    onTapPreview: { activeSheet = .preview(item) },
-                                    onToggleTrash: {
-                                        if isSelected {
-                                            selectedIds.remove(item.id)
-                                        } else {
-                                            selectedIds.insert(item.id)
-                                        }
-                                    }
-                                )
-                            }
+                        if item.isCloudOnly {
+                            Image(systemName: "icloud")
+                                .font(.caption2)
+                                .foregroundStyle(.cyan)
                         }
                     }
-                    .padding()
                 }
-                .background(Color(.systemGroupedBackground))
+                Spacer()
+                Text(Formatters.bytes(item.sizeBytes))
+                    .font(.subheadline.bold().monospacedDigit())
+                    .foregroundStyle(.purple)
+            }
+            .padding(12)
+            .background(Color(.secondarySystemGroupedBackground))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+    }
 
-                // Dedicated Sticky Action Bar (Delete directly OR Encrypt to Vault Drive/Telegram)
-                if isEncrypting || !selectedIds.isEmpty {
-                    VStack(spacing: 8) {
-                        if isEncrypting {
-                            ProgressView(value: encryptProgress)
-                                .tint(.indigo)
-                            Text(encryptStatus)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else {
-                            HStack {
-                                Text("\(selectedIds.count) oculto(s) seleccionados")
-                                    .font(.caption.bold())
-                                Spacer()
-                                Text(Formatters.bytes(selectedBytes))
-                                    .font(.caption.bold().monospacedDigit())
-                                    .foregroundStyle(.purple)
-                            }
+    private var stickyActionBar: some View {
+        VStack(spacing: 8) {
+            if isEncrypting {
+                ProgressView(value: encryptProgress)
+                    .tint(.indigo)
+                Text(encryptStatus)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Text("\(selectedIds.count) oculto(s) marcados")
+                        .font(.caption.bold())
+                    Spacer()
+                    Text(Formatters.bytes(selectedBytes))
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundStyle(.purple)
+                }
 
-                            HStack(spacing: 8) {
-                                Button {
-                                    Task {
-                                        isDeleting = true
-                                        let ids = Array(selectedIds)
-                                        let ok = await analyzer.deleteHiddenAssets(ids)
-                                        isDeleting = false
-                                        if ok {
-                                            selectedIds.subtract(ids)
-                                            lastDeletedCount = ids.count
-                                            showDeleteSuccess = true
-                                        }
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        if isDeleting {
-                                            ProgressView().tint(.white)
-                                        } else {
-                                            Image(systemName: "trash.fill")
-                                        }
-                                        Text("Eliminar")
-                                    }
-                                    .font(.subheadline.bold())
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.red)
-                                .disabled(isDeleting)
-
-                                Menu {
-                                    Button {
-                                        beginEncryptFromHidden(toTelegram: false)
-                                    } label: {
-                                        Label("Cifrar AES-256 → Google Drive", systemImage: "folder.badge.plus")
-                                    }
-                                    Button {
-                                        beginEncryptFromHidden(toTelegram: true)
-                                    } label: {
-                                        Label("Cifrar AES-256 → Telegram", systemImage: "paperplane.fill")
-                                    }
-                                } label: {
-                                    Label("Cifrar", systemImage: "lock.shield.fill")
-                                        .font(.subheadline.bold())
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.indigo)
-                                .disabled(isDeleting)
+                HStack(spacing: 8) {
+                    Button {
+                        Task {
+                            isDeleting = true
+                            let ids = Array(selectedIds)
+                            let ok = await analyzer.deleteHiddenAssets(ids)
+                            isDeleting = false
+                            if ok {
+                                selectedIds.subtract(ids)
+                                lastDeletedCount = ids.count
+                                showDeleteSuccess = true
+                                rebuildSwipeQueue()
                             }
                         }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isDeleting {
+                                ProgressView().tint(.white)
+                            } else {
+                                Image(systemName: "trash.fill")
+                            }
+                            Text("Eliminar")
+                        }
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                     }
-                    .padding()
-                    .background(Color(.systemBackground))
-                    .overlay(Divider(), alignment: .top)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(isDeleting)
+
+                    Menu {
+                        Button {
+                            beginEncryptFromHidden(toTelegram: true)
+                        } label: {
+                            Label("Cifrar AES-256 → Drive / Telegram", systemImage: "paperplane.fill")
+                        }
+                        Button {
+                            beginEncryptFromHidden(toTelegram: false)
+                        } label: {
+                            Label("Cifrar AES-256 → Carpeta Archivos", systemImage: "folder.badge.plus")
+                        }
+                    } label: {
+                        Label("Cifrar", systemImage: "lock.shield.fill")
+                            .font(.subheadline.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(isDeleting)
                 }
             }
         }
+        .padding()
+        .background(Color(.systemBackground))
+        .overlay(Divider(), alignment: .top)
+    }
+
+    // MARK: - Swipe Helpers
+
+    private func rebuildSwipeQueue() {
+        swipeQueueIds = visibleItems.filter { !selectedIds.contains($0.id) }.map(\.id)
+        swipeIndex = 0
+        swipeHistory.removeAll()
+        swipeDragOffset = .zero
+        isSwipeTransitioning = false
+    }
+
+    private func performHiddenSwipe(markTrash: Bool) {
+        guard !isSwipeTransitioning else { return }
+        let map = hiddenById
+        while swipeIndex < swipeQueueIds.count && map[swipeQueueIds[swipeIndex]] == nil {
+            swipeIndex += 1
+        }
+        guard swipeIndex < swipeQueueIds.count,
+              let item = map[swipeQueueIds[swipeIndex]] else { return }
+
+        isSwipeTransitioning = true
+        let decidedIdx = swipeIndex
+        UIImpactFeedbackGenerator(style: markTrash ? .medium : .light).impactOccurred()
+
+        withAnimation(.easeOut(duration: 0.18)) {
+            swipeDragOffset = CGSize(width: markTrash ? -420 : 420, height: 0)
+        }
+
+        if markTrash {
+            selectedIds.insert(item.id)
+        }
+        swipeHistory.append((id: item.id, markedTrash: markTrash))
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            swipeIndex = decidedIdx + 1
+            swipeDragOffset = .zero
+            isSwipeTransitioning = false
+        }
+    }
+
+    private func undoHiddenSwipe() {
+        guard !isSwipeTransitioning, let last = swipeHistory.popLast() else { return }
+        if last.markedTrash {
+            selectedIds.remove(last.id)
+        }
+        if let idx = swipeQueueIds.firstIndex(of: last.id) {
+            swipeIndex = idx
+        } else {
+            swipeIndex = max(0, swipeIndex - 1)
+        }
+        swipeDragOffset = .zero
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
     }
 
     // MARK: - Auth & Actions
 
     private func authenticateDeviceOwner() async {
+        guard !isAuthenticating else { return }
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+
         let context = LAContext()
         var err: NSError?
         if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
@@ -454,20 +824,23 @@ struct HiddenMediaView: View {
                     authError = nil
                     isUnlocked = true
                     await analyzer.loadHiddenItems()
+                    rebuildSwipeQueue()
                 }
             } catch {
                 authError = "Autenticación cancelada. Toca el botón para intentar de nuevo."
             }
         } else {
-            // Device without passcode configured: unlock directly
             isUnlocked = true
             await analyzer.loadHiddenItems()
+            rebuildSwipeQueue()
         }
     }
 
     private func lockAndClear() {
         isUnlocked = false
         selectedIds.removeAll()
+        swipeQueueIds.removeAll()
+        swipeHistory.removeAll()
         activeSheet = nil
         analyzer.clearHiddenItemsFromMemory()
     }
@@ -532,7 +905,7 @@ struct HiddenMediaView: View {
     }
 }
 
-/// Private preview sheet for Hidden items (never shows "Enviar a papelera general" so hidden items never leak into normal Trash).
+/// Private preview sheet for Hidden items (isolated from normal Trash).
 private struct HiddenPreviewSheet: View {
     let item: MediaItem
     @Environment(\.dismiss) private var dismiss

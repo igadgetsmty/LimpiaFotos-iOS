@@ -340,9 +340,9 @@ struct BackupToDriveView: View {
 
                         HStack(spacing: 10) {
                             Button {
-                                startExport(destination: .filesFolder)
+                                startExport(destination: .shareSheet)
                             } label: {
-                                Label("Guardar en Google Drive", systemImage: "folder.badge.plus")
+                                Label("Subir con Drive / Telegram", systemImage: "square.and.arrow.up")
                                     .font(.subheadline.bold())
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 6)
@@ -351,9 +351,9 @@ struct BackupToDriveView: View {
                             .tint(.blue)
 
                             Button {
-                                startExport(destination: .shareSheet)
+                                startExport(destination: .filesFolder)
                             } label: {
-                                Label("Compartir", systemImage: "square.and.arrow.up")
+                                Label("Archivos", systemImage: "folder.badge.plus")
                                     .font(.subheadline.bold())
                                     .padding(.vertical, 6)
                                     .padding(.horizontal, 4)

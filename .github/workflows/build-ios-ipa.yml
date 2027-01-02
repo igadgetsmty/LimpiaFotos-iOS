@@ -69,9 +69,9 @@ jobs:
                 "category": "utilities",
                 "versions": [
                   {
-                    "version": "1.9.0",
+                    "version": "2.0.0",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Nueva Bóveda cifrada AES-256-GCM (.lfvault) con Face ID para Drive y Telegram (fotos, videos 4K y documentos), nueva sección Álbum Oculto protegida con Face ID separada de las fotos normales, y corrección completa del respaldo de videos a Google Drive.",
+                    "localizedDescription": "Bóveda cifrada rediseñada como galería visual con carpetas, vista previa descifrada en RAM y acceso directo a tu carpeta cifrada de Google Drive y grupo privado de Telegram (sin API); corrección del Álbum Oculto con Modo Swipe y orden por tamaño; y respaldo directo a Drive/Telegram mejorado.",
                     "downloadURL": "https://github.com/${REPO}/releases/download/latest/LimpiaFotos.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

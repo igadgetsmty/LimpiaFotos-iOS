@@ -63,6 +63,8 @@ final class PhotoAnalyzer: ObservableObject {
     /// Strictly isolated Hidden album items (loaded ONLY after Face ID unlock, never mixed with allItems)
     @Published var hiddenItems: [MediaItem] = []
     @Published var isLoadingHidden: Bool = false
+    @Published var hiddenLoadProgress: Double = 0
+    @Published var hiddenLoadStatus: String = ""
 
     /// Safe staging queue before asking iOS to delete assets
     @Published var trashQueue: Set<String> = []
@@ -308,10 +310,18 @@ final class PhotoAnalyzer: ObservableObject {
     func loadHiddenItems() async {
         guard !isLoadingHidden else { return }
         isLoadingHidden = true
-        defer { isLoadingHidden = false }
+        hiddenLoadProgress = 0.02
+        hiddenLoadStatus = "Buscando álbum Oculto..."
+        defer {
+            isLoadingHidden = false
+            hiddenLoadProgress = 1.0
+        }
 
-        let loaded: [MediaItem] = await Task.detached(priority: .userInitiated) {
+        // Phase A: Fetch hidden PHAssets fast (no fragile NSPredicate on isHidden)
+        let fetchedAssets: [PHAsset] = await Task.detached(priority: .userInitiated) {
             var assets: [PHAsset] = []
+            var seenIds = Set<String>()
+
             let fetchOpts = PHFetchOptions()
             fetchOpts.includeHiddenAssets = true
             fetchOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
@@ -324,55 +334,83 @@ final class PhotoAnalyzer: ObservableObject {
             hiddenAlbums.enumerateObjects { collection, _, _ in
                 let result = PHAsset.fetchAssets(in: collection, options: fetchOpts)
                 result.enumerateObjects { asset, _, _ in
-                    if asset.mediaType == .image || asset.mediaType == .video {
+                    if (asset.mediaType == .image || asset.mediaType == .video),
+                       seenIds.insert(asset.localIdentifier).inserted {
                         assets.append(asset)
                     }
                 }
             }
 
             if assets.isEmpty {
-                let fallbackOpts = PHFetchOptions()
-                fallbackOpts.includeHiddenAssets = true
-                fallbackOpts.predicate = NSPredicate(format: "isHidden == YES")
-                fallbackOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-                let allHidden = PHAsset.fetchAssets(with: fallbackOpts)
-                allHidden.enumerateObjects { asset, _, _ in
-                    if asset.mediaType == .image || asset.mediaType == .video {
+                let allOpts = PHFetchOptions()
+                allOpts.includeHiddenAssets = true
+                allOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+                let allRes = PHAsset.fetchAssets(with: allOpts)
+                allRes.enumerateObjects { asset, _, _ in
+                    if asset.isHidden,
+                       (asset.mediaType == .image || asset.mediaType == .video),
+                       seenIds.insert(asset.localIdentifier).inserted {
                         assets.append(asset)
                     }
                 }
             }
-
-            var out: [MediaItem] = []
-            out.reserveCapacity(assets.count)
-            autoreleasepool {
-                for asset in assets {
-                    let resources = PHAssetResource.assetResources(for: asset)
-                    let primary = resources.first(where: {
-                        $0.type == .fullSizeVideo || $0.type == .fullSizePhoto || $0.type == .video || $0.type == .photo
-                    }) ?? resources.first
-                    let size = Self.extractFileSize(from: resources)
-                    let cloudOnly = Self.extractIsCloudOnly(from: resources)
-                    let fname = primary?.originalFilename ?? (asset.mediaType == .video ? "Video.MOV" : "Foto.HEIC")
-                    out.append(MediaItem(
-                        id: asset.localIdentifier,
-                        asset: asset,
-                        filename: fname,
-                        isVideo: asset.mediaType == .video,
-                        sizeBytes: size,
-                        pixelWidth: asset.pixelWidth,
-                        pixelHeight: asset.pixelHeight,
-                        duration: asset.duration,
-                        creationDate: asset.creationDate,
-                        isScreenshot: asset.mediaSubtypes.contains(.photoScreenshot),
-                        isCloudOnly: cloudOnly
-                    ))
-                }
-            }
-            return out
+            return assets
         }.value
 
-        hiddenItems = loaded
+        if fetchedAssets.isEmpty {
+            hiddenItems = []
+            hiddenLoadStatus = "Sin elementos ocultos visibles"
+            return
+        }
+
+        // Phase B: Read exact sizes in batches of 100 with live progress
+        var collected: [MediaItem] = []
+        collected.reserveCapacity(fetchedAssets.count)
+        let total = fetchedAssets.count
+        let batchSize = 100
+        var offset = 0
+
+        while offset < total {
+            let end = min(offset + batchSize, total)
+            let slice = Array(fetchedAssets[offset..<end])
+            let batch: [MediaItem] = await Task.detached(priority: .userInitiated) {
+                var out: [MediaItem] = []
+                out.reserveCapacity(slice.count)
+                autoreleasepool {
+                    for asset in slice {
+                        let resources = PHAssetResource.assetResources(for: asset)
+                        let primary = resources.first(where: {
+                            $0.type == .fullSizeVideo || $0.type == .fullSizePhoto || $0.type == .video || $0.type == .photo
+                        }) ?? resources.first
+                        let size = Self.extractFileSize(from: resources)
+                        let cloudOnly = Self.extractIsCloudOnly(from: resources)
+                        let fname = primary?.originalFilename ?? (asset.mediaType == .video ? "Video.MOV" : "Foto.HEIC")
+                        out.append(MediaItem(
+                            id: asset.localIdentifier,
+                            asset: asset,
+                            filename: fname,
+                            isVideo: asset.mediaType == .video,
+                            sizeBytes: size,
+                            pixelWidth: asset.pixelWidth,
+                            pixelHeight: asset.pixelHeight,
+                            duration: asset.duration,
+                            creationDate: asset.creationDate,
+                            isScreenshot: asset.mediaSubtypes.contains(.photoScreenshot),
+                            isCloudOnly: cloudOnly
+                        ))
+                    }
+                }
+                return out
+            }.value
+
+            collected.append(contentsOf: batch)
+            offset = end
+            hiddenLoadProgress = max(0.05, Double(offset) / Double(total))
+            hiddenLoadStatus = "Leyendo ocultos (\(offset)/\(total))..."
+        }
+
+        hiddenItems = collected
+        hiddenLoadStatus = "\(collected.count) elementos cargados"
     }
 
     func clearHiddenItemsFromMemory() {
