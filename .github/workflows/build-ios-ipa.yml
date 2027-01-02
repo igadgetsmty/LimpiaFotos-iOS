@@ -11,7 +11,7 @@ permissions:
 jobs:
   build-ipa:
     name: Compilar IPA y fuente para SideStore
-    runs-on: macos-26
+    runs-on: macos-15
 
     steps:
       - name: Descargar código
